@@ -37,6 +37,23 @@ py build.py        # PyInstaller, спецификации: build.spec / VoiceCo
 Inno Setup из `installer.iss`. Готовые сборки, venv и бинарники в репозиторий
 не коммитятся.
 
+### Внешние компоненты (скачиваются отдельно, в git не входят)
+
+| Компонент | Зачем нужен | Куда положить |
+|---|---|---|
+| `vosk-model-small-ru-0.22/` | Распознавание русской речи | Рядом с `main.py`; `build_pi.py` копирует её в `dist\` рядом с exe |
+| `OllamaSetup.exe` | Установщик Ollama — локального LLM-бэкенда (`http://localhost:11434/v1`, альтернатива Groq) | Рядом с `installer.iss` перед сборкой установщика |
+
+- Модель Vosk: [alphacephei.com/vosk/models](https://alphacephei.com/vosk/models).
+- Ollama: [ollama.com/download](https://ollama.com/download).
+
+`OllamaSetup.exe` (1,9 ГБ) не хранится в репозитории: это чужой бинарник,
+превышающий лимит GitHub 100 МБ на файл. При сборке установщика он включается
+в него (`installer.iss`, раздел `[Files]`), а пользователю при установке
+предлагается необязательная задача «Установить Ollama» (по умолчанию снята;
+пропускается, если Ollama уже стоит). Если Ollama не нужна и выбран Groq,
+файл можно не скачивать — сборка exe от этого не зависит.
+
 ## Структура
 
 - `main.py` — точка входа, UI (CustomTkinter), команды, LLM-диалог
