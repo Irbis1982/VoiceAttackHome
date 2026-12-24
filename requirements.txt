@@ -1,0 +1,28 @@
+# VoiceControl Home - зависимости
+# Фиксированные версии для стабильной сборки
+
+# Критичные версии (не менять!)
+numpy==1.26.4
+tensorflow==2.15.0
+tf-keras==2.15.0
+ml-dtypes==0.2.0
+opencv-python==4.10.0.84
+
+# Основные зависимости
+vosk==0.3.45
+customtkinter==5.2.2
+pyautogui==0.9.54
+pyperclip==1.9.0
+pygetwindow==0.0.9
+pystray==0.19.5
+sounddevice==0.5.0
+requests==2.32.3
+Pillow==10.4.0
+duckduckgo-search==6.3.0
+
+# DeepFace
+deepface==0.0.92
+setuptools==69.5.1
+
+# Плагины (если будут зависимости)
+# plugins/file_manager - использует только стандартные библиотеки

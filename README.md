@@ -1,0 +1,53 @@
+# VoiceControl Home («Синтетика»)
+
+Голосовой ассистент для Windows: распознавание русской речи (Vosk), голосовые
+команды, биометрическая проверка владельца (лицо/голос), диалоговый режим с LLM
+(Groq или локальный Ollama), плагины и управление окнами.
+
+## Запуск из исходников
+
+Требуется Windows и Python 3.11.
+
+```powershell
+py -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+Модель Vosk (`vosk-model-small-ru-0.22`) скачивается отдельно с
+[alphacephei.com/vosk/models](https://alphacephei.com/vosk/models) и кладётся
+рядом с `main.py` — в репозиторий она не входит.
+
+Скопируйте `settings.example.json` в `settings.json` и вставьте свой API-ключ
+LLM (`llm_api_key`). Локальный `settings.json` в репозиторий не попадает
+(см. `.gitignore`). Рабочие данные программы хранятся в
+`%APPDATA%\VoiceControlHome`.
+
+```powershell
+py main.py
+```
+
+## Сборка
+
+```powershell
+py build.py        # PyInstaller, спецификации: build.spec / VoiceControlHome.spec
+```
+
+Альтернативный сценарий — `build.bat` / `build_pi.py`, установщик собирается
+Inno Setup из `installer.iss`. Готовые сборки, venv и бинарники в репозиторий
+не коммитятся.
+
+## Структура
+
+- `main.py` — точка входа, UI (CustomTkinter), команды, LLM-диалог
+- `managers.py` — менеджеры: переменные, события, лицо (DeepFace), голос
+- `vad.py` — фильтр голосовой активности
+- `editor.py` — редактор команд
+- `plugins/` — плагины (`file_manager` и др.)
+- `rust_bridge/` — Rust-модуль на PyO3 (мониторинг окон)
+- `commands.json` — команды по умолчанию
+
+## Примечание по безопасности
+
+API-ключи, биометрические данные владельца (`owner_*.dat`) и локальные
+настройки в репозиторий не входят.

@@ -1,0 +1,36 @@
+# Виртуальное окружение и сборки
+venv/
+build/
+dist/
+installer/
+*.egg-info/
+
+# Rust
+rust_bridge/target/
+
+# Локальные модели и сторонние бинарники
+vosk-model-small-ru-0.22/
+OllamaSetup.exe
+*.exe
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Пользовательские данные и биометрия (не публикуются)
+settings.json
+unknown_phrases.json
+owner_face.dat
+owner_voice.dat
+voice_sample.wav
+memory/
+cache/
+debug.log
+*.log
+
+# Прочее
+.idea/
+.vscode/
+.DS_Store

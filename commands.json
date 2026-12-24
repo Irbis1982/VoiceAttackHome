@@ -1,0 +1,22 @@
+[
+    {
+        "name": "Приветствие",
+        "triggers": [
+            "привет",
+            "здравствуй",
+            "хай"
+        ],
+        "action": "text",
+        "text": "Привет! Чем могу помочь?",
+        "require_face": false,
+        "require_voice": false
+    },
+    {
+        "name": "Открой браузер",
+        "triggers": [
+            "открой браузер"
+        ],
+        "action": "program",
+        "path": "C:/Program Files/Google/Chrome/Application/chrome.exe"
+    }
+]

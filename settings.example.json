@@ -1,0 +1,18 @@
+{
+  "autostart": false,
+  "start_minimized": false,
+  "close_to_tray": true,
+  "tts_voice": "kseniya",
+  "assistant_name": "Синтетика",
+  "name_variants": "",
+  "llm_enabled": true,
+  "llm_backend": "groq",
+  "llm_url": "",
+  "llm_api_key": "",
+  "llm_model": "llama-3.3-70b-versatile",
+  "llm_confidence": 0.6,
+  "llm_timeout": 30,
+  "ollama_autostart": true,
+  "dialog_mode_enabled": true,
+  "dialog_timeout": 30
+}
