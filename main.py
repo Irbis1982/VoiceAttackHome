@@ -1,4 +1,4 @@
-# main.py - VoiceControl Home v1.1: голосовой ассистент "Синтетика"
+# main.py - VoiceControl Home v0.3beta: голосовой ассистент "Синтетика"
 import os
 import sys
 import json
@@ -77,6 +77,7 @@ else:
 # ============================================================
 # РАЗДЕЛЕНИЕ ПУТЕЙ: только чтение vs запись (APPDATA)
 # ============================================================
+APP_VERSION = "0.3beta"  # ещё тестируется, не релиз
 VOSK_MODEL_PATH = BASE_DIR / "vosk-model-small-ru-0.22"
 ICON_PATH = BASE_DIR / "VCH.ico"
 
@@ -91,6 +92,46 @@ CACHE_DIR = DATA_DIR / "cache"
 FACTS_FILE = MEMORY_DIR / "facts.json"
 PROFILE_FILE = MEMORY_DIR / "profile.json"
 CACHE_FILE = CACHE_DIR / "cache.json"
+
+# ============================================================
+# ТЕМА ОФОРМЛЕНИЯ (dark | light | system)
+# ============================================================
+UI_BG = "#0f0f1e"
+UI_CARD = "#1a1a2e"
+UI_INNER = "#0f0f1e"
+UI_MUTED = "#95A5A6"
+UI_TEXT = "#e8e8e8"
+UI_THEME_EFFECTIVE = "dark"  # фактическая светлая/тёмная палитра
+
+
+def _system_is_dark():
+    """Тёмная тема Windows по реестру (Personalize/AppsUseLightTheme)."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        return int(value) == 0
+    except Exception:
+        return True
+
+
+def _apply_theme_palette(theme):
+    """Выставить глобальные цвета UI под тему; вернуть режим для CustomTkinter."""
+    global UI_BG, UI_CARD, UI_INNER, UI_MUTED, UI_TEXT, UI_THEME_EFFECTIVE
+    if theme == "light":
+        UI_THEME_EFFECTIVE = "light"
+    elif theme == "system":
+        UI_THEME_EFFECTIVE = "dark" if _system_is_dark() else "light"
+    else:
+        UI_THEME_EFFECTIVE = "dark"
+    if UI_THEME_EFFECTIVE == "light":
+        UI_BG, UI_CARD, UI_INNER = "#eceff3", "#ffffff", "#f5f7fa"
+        UI_MUTED, UI_TEXT = "#5b6572", "#1a1a2e"
+    else:
+        UI_BG, UI_CARD, UI_INNER = "#0f0f1e", "#1a1a2e", "#0f0f1e"
+        UI_MUTED, UI_TEXT = "#95A5A6", "#e8e8e8"
+    return {"dark": "Dark", "light": "Light", "system": "System"}.get(theme, "Dark")
 
 # ============================================================
 # МИГРАЦИЯ старых данных из папки программы в APPDATA
@@ -709,6 +750,14 @@ class ToolManager:
                 handlers["create_folder"] = lambda: create_folder(
                     arguments.get("path"), plugin=plugin)
 
+            # Инструменты плагинов: обработчик регистрирует сам плагин
+            # (см. BasePlugin.get_tool_handlers), правок здесь не требуется.
+            for entry in self.plugin_tools:
+                schema_name = entry.get("schema", {}).get("function", {}).get("name")
+                handler = entry.get("handler")
+                if schema_name == tool_name and callable(handler):
+                    return handler(arguments)
+
             if tool_name in handlers:
                 return handlers[tool_name]()
             return {"error": f"Неизвестный инструмент: {tool_name}"}
@@ -716,10 +765,11 @@ class ToolManager:
             self.log(f"❌ Ошибка инструмента {tool_name}: {e}", "error")
             return {"error": str(e)}
 
-    def register_tool(self, tool_schema, plugin_name=None):
+    def register_tool(self, tool_schema, plugin_name=None, handler=None):
         entry = {
             "plugin_name": plugin_name or "builtin",
             "schema": tool_schema,
+            "handler": handler,
         }
         self.plugin_tools.append(entry)
         tool_name = tool_schema.get("function", {}).get("name", "?")
@@ -1060,7 +1110,10 @@ class SettingsManager:
         self.settings_file = str(settings_file)
         self.settings = {
             "autostart": False, "start_minimized": False, "close_to_tray": True,
-            "tts_voice": "kseniya", "assistant_name": ASSISTANT_NAME, "name_variants": "",
+            "theme": "dark",
+            "tts_voice": "kseniya", "tts_engine": "silero", "tts_piper_model": "",
+            "tts_xtts_speaker": "",
+            "assistant_name": ASSISTANT_NAME, "name_variants": "",
             "llm_enabled": False,
             "llm_backend": "ollama",
             "llm_url": "",
@@ -1068,6 +1121,13 @@ class SettingsManager:
             "llm_model": "qwen2.5:7b",
             "llm_confidence": 0.6,
             "llm_timeout": 30,
+            "llm_auto_fallback": True,
+            "llm_fallback_backend": "opencode,ollama",
+            "llm_fallback_model": "qwen2.5:7b",
+            "llm_fallback_api_key": "",
+            "llm_opencode_path": "",
+            "llm_opencode_timeout": 300,
+            "llm_opencode_auto": False,
             "ollama_autostart": True,
             "dialog_mode_enabled": True, "dialog_timeout": 30,
         }
@@ -1135,17 +1195,245 @@ class TTSManager(threading.Thread):
     }
     SAMPLE_RATE = 48000
 
-    def __init__(self, initial_voice="kseniya"):
+    ENGINES = ("silero", "piper", "xtts")
+    XTTS_MODEL = "tts_models/multilingual/multi-dataset/xtts_v2"
+
+    def __init__(self, initial_voice="kseniya", engine="silero", piper_model="",
+                 xtts_speaker=""):
         super().__init__()
         self.q = queue.Queue()
         self.daemon = True
         self._model = None
+        self._piper_voice = None
+        self._xtts = None
+        self._xtts_speaker_path = None
         self._current_voice = initial_voice
+        self._engine = engine if engine in self.ENGINES else "silero"
+        self._piper_model = piper_model or ""
+        self._xtts_speaker = xtts_speaker or ""
         self._started_event = threading.Event()
         self._finished_event = threading.Event()
         self.start()
 
+    def _is_loaded(self):
+        return self._model is not None or self._piper_voice is not None or self._xtts is not None
+
+    def set_engine(self, engine, piper_model=None, xtts_speaker=None):
+        """Переключить TTS-движок (silero|piper|xtts). Загрузка — лениво, в потоке озвучки."""
+        if engine not in self.ENGINES:
+            return False
+        if piper_model is not None:
+            self._piper_model = piper_model or ""
+        if xtts_speaker is not None:
+            self._xtts_speaker = xtts_speaker or ""
+        if engine == self._engine and self._is_loaded():
+            return True
+        self._engine = engine
+        self._model = None
+        self._piper_voice = None
+        self._xtts = None
+        self._xtts_speaker_path = None
+        print(f"TTS-движок переключён на {engine} (загрузится при следующей фразе)")
+        return True
+
+    def get_engine(self):
+        return self._engine
+
+    def _resolve_piper_model(self):
+        candidates = []
+        if self._piper_model:
+            raw = str(self._piper_model).strip()
+            p = Path(os.path.expandvars(os.path.expanduser(raw)))
+            if not p.is_absolute():
+                p = BASE_DIR / p
+            candidates.append(p)
+        piper_dir = BASE_DIR / "piper"
+        if piper_dir.is_dir():
+            candidates.extend(sorted(piper_dir.glob("*.onnx")))
+        for p in candidates:
+            if p.is_file():
+                return p
+        return None
+
+    def _load_piper(self):
+        try:
+            try:
+                from piper_tts import PiperVoice
+            except ImportError:
+                from piper import PiperVoice  # имя до версии 2.0
+        except ImportError:
+            print("Piper не найден. Установка: pip install piper-tts")
+            return False
+        model_path = self._resolve_piper_model()
+        if model_path is None:
+            print("Не найден голос Piper (.onnx). Положите голос в папку piper/ рядом с main.py "
+                  "или укажите путь в настройках (tts_piper_model).")
+            return False
+        config_path = Path(str(model_path) + ".json")
+        if not config_path.is_file():
+            alt = model_path.with_suffix(".onnx.json")
+            config_path = alt if alt.is_file() else config_path
+        try:
+            print(f"Загружаю Piper: {model_path.name}...")
+            try:
+                self._piper_voice = PiperVoice.load(
+                    str(model_path),
+                    config_path=str(config_path) if config_path.is_file() else None)
+            except TypeError:
+                self._piper_voice = PiperVoice.load(str(model_path))
+            print(f"Piper загружен (голос: {model_path.stem})")
+            return True
+        except Exception as e:
+            print(f"Ошибка загрузки Piper: {e}")
+            self._piper_voice = None
+            return False
+
+    def _synth_piper_chunk(self, text):
+        """Синтез одного куска Piper в (float32 np.ndarray, sample_rate).
+
+        Поддерживает оба API: новый piper-tts/piper_tts (synthesize(text)
+        возвращает чанки с audio_float_array) и старый (synthesize(text, wav)).
+        """
+        voice = self._piper_voice
+        # Новый API
+        try:
+            result = voice.synthesize(text)
+        except TypeError:
+            result = None
+        if result is not None:
+            parts = []
+            sample_rate = voice.config.sample_rate
+            for chunk in result:
+                arr = getattr(chunk, "audio_float_array", None)
+                if arr is None:
+                    arr = getattr(chunk, "audio", None)
+                if arr is not None:
+                    parts.append(np.asarray(arr, dtype=np.float32).flatten())
+                    sample_rate = getattr(chunk, "sample_rate", sample_rate) or sample_rate
+            if parts:
+                return np.concatenate(parts), sample_rate
+        # Старый API: запись в wav
+        import io
+        import wave as wavemod
+        buf = io.BytesIO()
+        with wavemod.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(voice.config.sample_rate)
+            voice.synthesize(text, wf)
+        buf.seek(0)
+        with wavemod.open(buf, "rb") as rf:
+            frames = rf.readframes(rf.getnframes())
+            sample_rate = rf.getframerate()
+        audio_np = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        return audio_np, sample_rate
+
+    def _resolve_xtts_speaker(self):
+        """Путь к образцу голоса для клонирования XTTS."""
+        candidates = []
+        if self._xtts_speaker:
+            p = Path(os.path.expandvars(os.path.expanduser(str(self._xtts_speaker).strip())))
+            if not p.is_absolute():
+                p = BASE_DIR / p
+            candidates.append(p)
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        candidates.append(Path(appdata) / "VoiceControlHome" / "tts_voices" / "default.wav")
+        candidates.append(BASE_DIR / "voice_sample.wav")
+        for p in candidates:
+            if p.is_file():
+                return p
+        return None
+
+    def _load_xtts(self):
+        """Загрузить XTTS-v2 (Coqui). Модель (~2 ГБ) скачивается при первом запуске.
+        GPU (CUDA) сильно ускоряет синтез; на CPU работает, но заметно медленнее."""
+        try:
+            from TTS.api import TTS as CoquiTTS
+        except Exception as e:
+            print(f"Пакет Coqui TTS не найден (pip install coqui-tts): {e}")
+            return False
+        speaker = self._resolve_xtts_speaker()
+        if speaker is None:
+            print("Не найден образец голоса для XTTS (.wav, 3-10 сек чистой речи). "
+                  "Укажите файл в Настройках -> Голос или положите в "
+                  "%APPDATA%/VoiceControlHome/tts_voices/default.wav")
+            return False
+        try:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            print(f"Загружаю XTTS ({device})... первый запуск качает модель (~2 ГБ)")
+            model = CoquiTTS(self.XTTS_MODEL)
+            try:
+                model = model.to(device)
+            except Exception:
+                pass
+            self._xtts = model
+            self._xtts_speaker_path = str(speaker)
+            self._patch_xtts_audio_loader()
+            print(f"XTTS загружен, образец голоса: {speaker.name}")
+            return True
+        except Exception as e:
+            print(f"Ошибка загрузки XTTS: {e}")
+            self._xtts = None
+            return False
+
+    @staticmethod
+    def _patch_xtts_audio_loader():
+        """Замена загрузки образца в XTTS: torchaudio.load в новых версиях
+        требует FFmpeg shared (torchcodec), которого может не быть.
+        Читаем образец через soundfile + librosa-resample — без FFmpeg."""
+        try:
+            import librosa
+            import soundfile as sf
+            import torch as _torch
+            import TTS.tts.models.xtts as xtts_mod
+
+            def _load_audio(audiopath, sampling_rate):
+                audio, sr = sf.read(str(audiopath), dtype="float32")
+                audio = np.asarray(audio, dtype=np.float32)
+                if audio.ndim > 1:
+                    audio = audio.mean(axis=1)
+                if sr != sampling_rate:
+                    audio = librosa.resample(audio, orig_sr=sr, target_sr=sampling_rate)
+                tensor = _torch.from_numpy(np.asarray(audio, dtype=np.float32)).unsqueeze(0)
+                tensor.clip_(-1, 1)
+                return tensor
+
+            xtts_mod.load_audio = _load_audio
+            return True
+        except Exception as e:
+            print(f"Не удалось подменить загрузку аудио XTTS (работаем через torchaudio): {e}")
+            return False
+
+    def _synth_xtts_chunk(self, text):
+        """Синтез одного куска XTTS с клонированием голоса образца."""
+        wav = self._xtts.tts(text=text, speaker_wav=self._xtts_speaker_path, language="ru")
+        audio_np = np.asarray(wav, dtype=np.float32).flatten()
+        sample_rate = 24000
+        try:
+            sample_rate = int(self._xtts.synthesizer.output_sample_rate)
+        except Exception:
+            pass
+        return audio_np, sample_rate
+
     def _load_model(self):
+        """Загрузить активный движок с откатом по цепочке xtts -> piper -> silero."""
+        chains = {"xtts": ("xtts", "piper", "silero"),
+                  "piper": ("piper", "silero"),
+                  "silero": ("silero",)}
+        for engine in chains.get(self._engine, ("silero",)):
+            if engine == "xtts":
+                ok = self._load_xtts()
+            elif engine == "piper":
+                ok = self._load_piper()
+            else:
+                ok = self._load_silero()
+            if ok:
+                self._engine = engine
+                return True
+            print(f"TTS-движок {engine} недоступен, пробую следующий...")
+        return False
+
+    def _load_silero(self):
         if self._model is not None:
             return True
         try:
@@ -1179,7 +1467,7 @@ class TTSManager(threading.Thread):
                 continue
             if text is None:
                 break
-            if self._model is None:
+            if not self._is_loaded():
                 if not self._load_model():
                     continue
             try:
@@ -1192,12 +1480,18 @@ class TTSManager(threading.Thread):
                 text = normalize_for_tts(text)
                 chunks = _split_text_for_tts(text, max_len=900)
                 self._started_event.set()
-                print(f"🔊 TTS НАЧИНАЕТ ГОВОРИТЬ ({len(chunks)} частей)")
+                print(f"🔊 TTS НАЧИНАЕТ ГОВОРИТЬ ({len(chunks)} частей, движок {self._engine})")
                 for chunk in chunks:
-                    audio_tensor = self._model.apply_tts(
-                        text=chunk, speaker=voice, sample_rate=self.SAMPLE_RATE)
-                    audio_np = audio_tensor.numpy().astype(np.float32)
-                    sd.play(audio_np, self.SAMPLE_RATE, blocking=True)
+                    if self._engine == "xtts" and self._xtts is not None:
+                        audio_np, sample_rate = self._synth_xtts_chunk(chunk)
+                    elif self._engine == "piper" and self._piper_voice is not None:
+                        audio_np, sample_rate = self._synth_piper_chunk(chunk)
+                    else:
+                        audio_tensor = self._model.apply_tts(
+                            text=chunk, speaker=voice, sample_rate=self.SAMPLE_RATE)
+                        audio_np = audio_tensor.numpy().astype(np.float32)
+                        sample_rate = self.SAMPLE_RATE
+                    sd.play(audio_np, sample_rate, blocking=True)
                     time.sleep(0.5)
                 time.sleep(1.0)
                 self._finished_event.set()
@@ -1928,6 +2222,13 @@ class LLMManager:
             "default_model": "gemini-2.0-flash",
             "local": False,
         },
+        "opencode": {
+            "name": "🤖 OpenCode (агент Muse)",
+            "url": "",
+            "api_key": "",
+            "default_model": "",
+            "local": True,
+        },
         "custom": {
             "name": "🔧 Другой (OpenAI-совместимый)",
             "url": "",
@@ -1938,7 +2239,10 @@ class LLMManager:
     }
 
     def __init__(self, backend="ollama", url=None, api_key="", model=None,
-                 timeout=30, log_callback=None):
+                 timeout=30, log_callback=None, auto_fallback=True,
+                 fallback_backend="ollama", fallback_model="",
+                 fallback_api_key="", opencode_path="",
+                 opencode_timeout=300, opencode_auto=False):
         self.backend = backend
         cfg = self.BACKENDS.get(backend, self.BACKENDS["ollama"])
         self.base_url = url or cfg["url"]
@@ -1949,24 +2253,185 @@ class LLMManager:
         self._warmup_done = False
         self._local_process = None
         self._local_started_by_ada = False
+        # Авто-фолбэк: основной движок недоступен (нет интернета и т.п.) —
+        # автоматически пробуем запасной (по умолчанию локальная Ollama/Qwen).
+        self.auto_fallback = bool(auto_fallback)
+        self.fallback_backend = fallback_backend or "ollama"
+        self.fallback_model = fallback_model or ""
+        self.fallback_api_key = fallback_api_key or ""
+        self._active_backend = None
+        self.opencode_path = opencode_path or ""
+        try:
+            self.opencode_timeout = max(30, int(opencode_timeout or 300))
+        except (TypeError, ValueError):
+            self.opencode_timeout = 300
+        self.opencode_auto = bool(opencode_auto)
+        self._opencode_exe = None
+        self._opencode_session_id = None
 
-    def _get_headers(self):
+    def _get_headers(self, api_key=None):
         headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        key = self.api_key if api_key is None else api_key
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
         return headers
 
-    def is_available(self):
+    def _primary_endpoint(self):
+        cfg = self.BACKENDS.get(self.backend, self.BACKENDS["ollama"])
+        return {"backend": self.backend, "base_url": self.base_url,
+                "api_key": self.api_key, "model": self.model,
+                "local": bool(cfg.get("local")), "fallback": False}
+
+    def _fallback_endpoint(self):
+        endpoints = self._fallback_endpoints()
+        return endpoints[0] if endpoints else None
+
+    def _fallback_endpoints(self):
+        """Запасные движки: llm_fallback_backend может быть списком через запятую,
+        например 'opencode,ollama' (Groq → агент OpenCode → локальная Ollama/Qwen)."""
+        if not self.auto_fallback:
+            return []
+        names = [n.strip() for n in str(self.fallback_backend or "").split(",") if n.strip()]
+        endpoints = []
+        for name in names:
+            if name == self.backend or name in [e["backend"] for e in endpoints]:
+                continue
+            cfg = self.BACKENDS.get(name)
+            if not cfg:
+                continue
+            endpoints.append({"backend": name, "base_url": cfg["url"],
+                              "api_key": self.fallback_api_key,
+                              "model": self.fallback_model or cfg["default_model"],
+                              "local": bool(cfg.get("local")), "fallback": True})
+        return endpoints
+
+    def _candidate_endpoints(self):
+        return [self._primary_endpoint()] + self._fallback_endpoints()
+
+    def find_opencode_exe(self):
+        """Найти CLI OpenCode: настройка → PATH → карантин десктопной установки.
+        Бинарник в программу не встраивается и инсталлятор не раздувает."""
+        if self._opencode_exe and os.path.isfile(self._opencode_exe):
+            return self._opencode_exe
+        import shutil as _shutil
+        candidates = []
+        if self.opencode_path:
+            candidates.append(os.path.expandvars(os.path.expanduser(str(self.opencode_path))))
+        for name in ("opencode", "opencode-cli"):
+            found = _shutil.which(name)
+            if found:
+                candidates.append(found)
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            cli_root = Path(appdata) / "rune-opencode.stable" / "cli"
+            if cli_root.is_dir():
+                candidates.extend(sorted(
+                    (str(p) for p in cli_root.glob("*/opencode-cli.exe")),
+                    key=lambda p: Path(p).stat().st_mtime, reverse=True))
+        home = Path.home()
+        candidates += [str(home / ".opencode" / "bin" / "opencode.exe"),
+                       str(home / ".local" / "bin" / "opencode.exe")]
+        for candidate in candidates:
+            if candidate and os.path.isfile(candidate):
+                self._opencode_exe = candidate
+                return candidate
+        return None
+
+    def _agent_query_opencode(self, phrase, tools_schema=None, tool_executor=None):
+        """Запрос к агенту OpenCode через CLI (`opencode run --format json`).
+        Агент сам пользуется своими инструментами (файлы, команды, картинки)
+        в папке проекта; ответом возвращается его финальный текст."""
+        exe = self.find_opencode_exe()
+        if not exe:
+            self.log("⚠️ OpenCode CLI не найден (нужна установленная десктопная версия OpenCode)", "warning")
+            return None
+        prompt = (
+            "Ты — мозг голосового ассистента VoiceControl Home, работаешь в папке проекта.\n"
+            f"Запрос пользователя: {phrase}\n"
+            "Если запрос требует действия (открыть или прочитать файл, создать изображение, "
+            "выполнить задачу в проекте) — выполни его своими инструментами здесь и кратко "
+            "отчитайся по-русски, включая путь к результату. Если это обычный вопрос или "
+            "разговор — просто ответь кратко по-русски. Не выдумывай результаты: если не "
+            "получилось выполнить — честно скажи, что именно не удалось."
+        )
+        attempts = []
+        if self._opencode_session_id:
+            attempts.append(self._opencode_session_id)
+        attempts.append(None)
+        for session_id in attempts:
+            argv = [exe, "run", "--format", "json"]
+            if session_id:
+                argv += ["--session", session_id]
+            if self.opencode_auto:
+                argv.append("--auto")
+            argv.append(prompt)
+            try:
+                proc = subprocess.run(
+                    argv, cwd=str(BASE_DIR), capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=self.opencode_timeout)
+            except subprocess.TimeoutExpired:
+                self.log(f"⚠️ OpenCode не ответил за {self.opencode_timeout} секунд", "warning")
+                return None
+            except Exception as e:
+                self.log(f"❌ Ошибка запуска OpenCode: {e}", "error")
+                return None
+            texts = []
+            error_message = None
+            for line in (proc.stdout or "").splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    event = json.loads(line)
+                except Exception:
+                    continue
+                if event.get("sessionID"):
+                    self._opencode_session_id = event["sessionID"]
+                if event.get("type") == "error":
+                    err = event.get("error") or {}
+                    error_message = err.get("message") or str(err)
+                elif event.get("type") == "text":
+                    part_text = (event.get("part") or {}).get("text", "")
+                    if part_text:
+                        texts.append(part_text.strip())
+            answer = "\n".join(texts).strip()
+            if proc.returncode == 0 and answer:
+                return {"type": "text_response", "text": answer[:2000]}
+            if error_message:
+                self.log(f"⚠️ OpenCode: {str(error_message)[:200]}", "warning")
+            if session_id:
+                self._opencode_session_id = None
+                continue  # повтор без сессии
+            self.log(f"⚠️ OpenCode вернул пустой ответ (код {proc.returncode})", "warning")
+            return None
+        return None
+
+    def _probe(self, endpoint, timeout=3, log_errors=True):
+        if endpoint.get("backend") == "opencode":
+            return self.find_opencode_exe() is not None
         try:
-            r = requests.get(f"{self.base_url}/models", timeout=3,
-                             headers=self._get_headers())
+            r = requests.get(f"{endpoint['base_url']}/models", timeout=timeout,
+                             headers=self._get_headers(endpoint.get("api_key", "")))
             if r.status_code == 200:
                 return True
-            self.log(f"⚠️ {self.backend} вернул {r.status_code}: {r.text[:160]}", "warning")
+            if log_errors:
+                self.log(f"⚠️ {endpoint['backend']} вернул {r.status_code}: {r.text[:160]}", "warning")
             return False
         except Exception as e:
-            self.log(f"❌ Проверка {self.backend}: {e}", "error")
+            if log_errors:
+                self.log(f"❌ Проверка {endpoint['backend']}: {e}", "error")
             return False
+
+    def is_available(self):
+        """Доступен ли ОСНОВНОЙ движок (проверка кнопки в настройках и т.п.)."""
+        return self._probe(self._primary_endpoint(), log_errors=True)
+
+    def is_any_available(self):
+        """Доступен ли хоть один движок: основной или фолбэк."""
+        for endpoint in self._candidate_endpoints():
+            if self._probe(endpoint, log_errors=False):
+                return True
+        return False
 
     def list_models(self):
         try:
@@ -1988,22 +2453,23 @@ class LLMManager:
             pass
         return []
 
-    def warmup(self):
-        if self._warmup_done:
-            return
-        cfg = self.BACKENDS.get(self.backend, {})
-        if not cfg.get("local"):
+    def warmup(self, endpoint=None):
+        endpoint = endpoint or self._primary_endpoint()
+        if endpoint.get("backend") == "opencode" or not endpoint.get("local"):
             self._warmup_done = True
+            return
+        if endpoint["backend"] == self.backend and self._warmup_done:
             return
         try:
             requests.post(
-                f"{self.base_url}/chat/completions",
-                json={"model": self.model,
+                f"{endpoint['base_url']}/chat/completions",
+                json={"model": endpoint["model"],
                       "messages": [{"role": "user", "content": "ok"}],
                       "max_tokens": 5},
-                headers=self._get_headers(), timeout=60)
-            self._warmup_done = True
-            self.log("🧠 Модель LLM прогрета", "info")
+                headers=self._get_headers(endpoint.get("api_key", "")), timeout=60)
+            if endpoint["backend"] == self.backend:
+                self._warmup_done = True
+            self.log(f"🧠 Модель LLM прогрета ({endpoint['backend']}/{endpoint['model']})", "info")
         except Exception as e:
             self.log(f"⚠️ Прогрев LLM не удался: {e}", "warning")
 
@@ -2023,14 +2489,17 @@ class LLMManager:
                 return c
         return None
 
-    def start_local_backend(self):
-        cfg = self.BACKENDS.get(self.backend, {})
+    def start_local_backend(self, endpoint=None):
+        endpoint = endpoint or self._primary_endpoint()
+        if endpoint.get("backend") == "opencode":
+            return self.find_opencode_exe() is not None
+        cfg = self.BACKENDS.get(endpoint["backend"], {})
         if not cfg.get("local"):
             return True
-        if self.is_available():
+        if self._probe(endpoint, log_errors=False):
             self.log(f"✅ {cfg['name']} уже запущен", "info")
             return True
-        exe = self.find_local_executable(self.backend)
+        exe = self.find_local_executable(endpoint["backend"])
         if not exe:
             self.log(f"⚠️ {cfg['name']} не установлен", "warning")
             return False
@@ -2043,7 +2512,7 @@ class LLMManager:
             self.log(f"✅ {cfg['name']} запущен (PID: {self._local_process.pid})", "info")
             for _ in range(20):
                 time.sleep(0.5)
-                if self.is_available():
+                if self._probe(endpoint, log_errors=False):
                     return True
             self.log(f"⚠️ {cfg['name']} не ответил за 10 секунд", "warning")
             return False
@@ -2070,14 +2539,40 @@ class LLMManager:
         self._local_process = None
 
     def agent_query(self, phrase, tools_schema=None, tool_executor=None):
-        if not self.is_available():
-            self.log(f"⚠️ {self.backend} недоступен", "warning")
-            return None
+        """Запрос к LLM с авто-фолбэком: пробуем движки по порядку
+        (основной → запасной), локальный при необходимости автозапускается."""
+        last_backend = None
+        for endpoint in self._candidate_endpoints():
+            backend_name = endpoint["backend"]
+            if not self._probe(endpoint, log_errors=False):
+                if endpoint.get("local") and backend_name != "opencode":
+                    self.log(f"ℹ️ {backend_name} не отвечает, пробую запустить локально...", "info")
+                    if not self.start_local_backend(endpoint):
+                        continue
+                else:
+                    suffix = " (пробую запасной движок)" if endpoint.get("fallback") is False else ""
+                    self.log(f"⚠️ {backend_name} недоступен{suffix}", "warning")
+                    continue
+            result = self._agent_query_via(endpoint, phrase, tools_schema, tool_executor)
+            if result is not None:
+                if self._active_backend is not None and self._active_backend != backend_name:
+                    self.log(f"🔀 Переключено на движок {backend_name} ({endpoint['model']})", "success")
+                self._active_backend = backend_name
+                return result
+            last_backend = backend_name
+            self.log(f"⚠️ {backend_name} не дал ответ, пробую следующий движок...", "warning")
+        if last_backend:
+            self.log("❌ Все движки LLM недоступны", "error")
+        return None
+
+    def _agent_query_via(self, endpoint, phrase, tools_schema=None, tool_executor=None):
+        if endpoint.get("backend") == "opencode":
+            return self._agent_query_opencode(phrase, tools_schema, tool_executor)
         if tools_schema is None:
             tools_schema = []
         try:
             payload = {
-                "model": self.model,
+                "model": endpoint["model"],
                 "messages": [
                     {"role": "system", "content": self.SYSTEM_PROMPT},
                     {"role": "user", "content": phrase}
@@ -2090,8 +2585,10 @@ class LLMManager:
                 payload["tools"] = tools_schema
 
             response = requests.post(
-                f"{self.base_url}/chat/completions",
-                json=payload, headers=self._get_headers(), timeout=self.timeout)
+                f"{endpoint['base_url']}/chat/completions",
+                json=payload,
+                headers=self._get_headers(endpoint.get("api_key", "")),
+                timeout=self.timeout)
             if response.status_code != 200:
                 self.log(f"⚠️ LLM вернул {response.status_code}: {response.text[:200]}", "warning")
                 return None
@@ -2120,10 +2617,11 @@ class LLMManager:
                     msgs.append({"role": "tool", "tool_call_id": tr["tool_call_id"],
                                  "content": json.dumps(tr["result"], ensure_ascii=False)})
                 final = requests.post(
-                    f"{self.base_url}/chat/completions",
-                    json={"model": self.model, "messages": msgs, "stream": False,
+                    f"{endpoint['base_url']}/chat/completions",
+                    json={"model": endpoint["model"], "messages": msgs, "stream": False,
                           "temperature": 0.3, "max_tokens": 500},
-                    headers=self._get_headers(), timeout=self.timeout)
+                    headers=self._get_headers(endpoint.get("api_key", "")),
+                    timeout=self.timeout)
                 if final.status_code == 200:
                     ft = final.json().get("choices", [{}])[0].get("message", {}).get("content", "")
                     return {"type": "tool_calls", "tool_results": tool_results, "final_response": ft}
@@ -2154,9 +2652,10 @@ class App(ctk.CTk):
             except Exception:
                 pass
 
-        self.title("VoiceControl Home")
-        self.geometry("900x600")
-        self.configure(fg_color="#0f0f1e")
+        self.title(f"VoiceControl Home v{APP_VERSION}")
+        self.geometry("980x640")
+        self.minsize(880, 540)
+        self.configure(fg_color=UI_BG)
         if ICON_PATH.exists():
             try:
                 self.iconbitmap(str(ICON_PATH))
@@ -2164,8 +2663,12 @@ class App(ctk.CTk):
                 pass
 
         self.settings_manager = SettingsManager()
+        self._apply_theme(self.settings_manager.get("theme", "dark"))
         self.tts_enabled = True
-        self.tts = TTSManager(initial_voice=self.settings_manager.get("tts_voice", "kseniya"))
+        self.tts = TTSManager(initial_voice=self.settings_manager.get("tts_voice", "kseniya"),
+                              engine=self.settings_manager.get("tts_engine", "silero"),
+                              piper_model=self.settings_manager.get("tts_piper_model", ""),
+                              xtts_speaker=self.settings_manager.get("tts_xtts_speaker", ""))
         self.var_manager = VariableManager()
         self.face_manager = FaceRecognitionManager(app=self, log_callback=self.log)
         self.voice_bio = VoiceBiometricManager(log_callback=self.log)
@@ -2181,6 +2684,13 @@ class App(ctk.CTk):
             model=self.settings_manager.get("llm_model", "qwen2.5:7b"),
             timeout=int(self.settings_manager.get("llm_timeout", 30)),
             log_callback=self.log,
+            auto_fallback=self.settings_manager.get("llm_auto_fallback", True),
+            fallback_backend=self.settings_manager.get("llm_fallback_backend", "ollama"),
+            fallback_model=self.settings_manager.get("llm_fallback_model", ""),
+            fallback_api_key=self.settings_manager.get("llm_fallback_api_key", ""),
+            opencode_path=self.settings_manager.get("llm_opencode_path", ""),
+            opencode_timeout=self.settings_manager.get("llm_opencode_timeout", 300),
+            opencode_auto=self.settings_manager.get("llm_opencode_auto", False),
         )
         self.cmd_mgr = CommandManager(
             log_callback=self.log, tts=self.tts, var_manager=self.var_manager,
@@ -2207,19 +2717,63 @@ class App(ctk.CTk):
         self.after(1000, self._greet)
 
     def _autostart_llm(self):
-        """Автозапуск локального бэкенда (только для ollama/strata/lm_studio)."""
+        """Автозапуск локального бэкенда (только для ollama/strata/lm_studio),
+        а при включённом фолбэке — и запасного локального (Ollama/Qwen)."""
         cfg = LLMManager.BACKENDS.get(self.llm_mgr.backend, {})
         if cfg.get("local"):
             if self.llm_mgr.start_local_backend():
                 if self.settings_manager.get("llm_enabled", False):
                     self.llm_mgr.warmup()
+        for fallback in self.llm_mgr._fallback_endpoints():
+            if fallback.get("local") and fallback.get("backend") != "opencode":
+                if self.llm_mgr.start_local_backend(fallback):
+                    if self.settings_manager.get("llm_enabled", False):
+                        self.llm_mgr.warmup(fallback)
+
+    def _apply_theme(self, theme):
+        """Применить тему оформления (dark/light/system) к окнам приложения."""
+        if theme not in ("dark", "light", "system"):
+            theme = "dark"
+        mode = _apply_theme_palette(theme)
+        try:
+            ctk.set_appearance_mode(mode)
+        except Exception:
+            pass
+        try:
+            self.configure(fg_color=UI_BG)
+        except Exception:
+            pass
+        for attr in ("_header_frame", "_left_panel", "_right_panel"):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                try:
+                    widget.configure(fg_color=UI_CARD)
+                except Exception:
+                    pass
+        if hasattr(self, "status_label"):
+            try:
+                if str(self.status_label.cget("text")).startswith("⏹"):
+                    self.status_label.configure(text_color=UI_MUTED)
+            except Exception:
+                pass
+        self._style_cmd_tree()
 
     def _build_ui(self):
-        header = ctk.CTkFrame(self, fg_color="#1a1a2e", height=60, corner_radius=0)
+        # --- Шапка: название + статус слева, управление справа ---
+        header = ctk.CTkFrame(self, fg_color=UI_CARD, height=64, corner_radius=0)
+        self._header_frame = header
         header.pack(fill="x")
         header.pack_propagate(False)
-        ctk.CTkLabel(header, text="🏠 VoiceControl Home",
-                     font=("Arial", 20, "bold")).pack(side="left", padx=20, pady=15)
+        title_frame = ctk.CTkFrame(header, fg_color="transparent")
+        title_frame.pack(side="left", padx=20, pady=6)
+        ctk.CTkLabel(title_frame, text="🏠 VoiceControl Home",
+                     font=("Arial", 19, "bold"), anchor="w").pack(anchor="w")
+        ctk.CTkLabel(title_frame, text="голосовой ассистент «Синтетика»",
+                     font=("Arial", 10), text_color=UI_MUTED, anchor="w").pack(anchor="w")
+        self.status_label = ctk.CTkLabel(
+            header, text="⏹ Остановлено", font=("Arial", 12, "bold"),
+            text_color=UI_MUTED)
+        self.status_label.pack(side="left", padx=25)
         btn_frame = ctk.CTkFrame(header, fg_color="transparent")
         btn_frame.pack(side="right", padx=20)
         self.start_btn = ctk.CTkButton(
@@ -2230,17 +2784,30 @@ class App(ctk.CTk):
             btn_frame, text="⏸️ СТОП", command=self.stop_listening,
             fg_color="#E03E3E", hover_color="#b83232", state="disabled", width=120)
         self.stop_btn.pack(side="left", padx=5)
-        ctk.CTkButton(btn_frame, text="⚙️", command=self.open_settings,
-                      width=40, fg_color="#6B4E9E").pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text="⚙️ Настройки", command=self.open_settings,
+                      width=110, fg_color="#6B4E9E").pack(side="left", padx=5)
         main_frame = ctk.CTkFrame(self, fg_color="transparent")
         main_frame.pack(fill="both", expand=True, padx=20, pady=10)
-        left_panel = ctk.CTkFrame(main_frame, fg_color="#1a1a2e", corner_radius=10, width=400)
+        left_panel = ctk.CTkFrame(main_frame, fg_color=UI_CARD, corner_radius=10, width=400)
+        self._left_panel = left_panel
         left_panel.pack(side="left", fill="both", expand=False, padx=(0, 5))
         left_panel.pack_propagate(False)
-        ctk.CTkLabel(left_panel, text="📝 Команды",
-                     font=("Arial", 14, "bold")).pack(pady=(15, 10))
-        self.cmd_listbox = ctk.CTkTextbox(left_panel, font=("Consolas", 11))
-        self.cmd_listbox.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        ctk.CTkLabel(left_panel, text="📝 Команды по группам",
+                     font=("Arial", 14, "bold")).pack(pady=(15, 5))
+        ctk.CTkLabel(left_panel, text="Двойной клик по команде — изменить",
+                     font=("Arial", 10), text_color=UI_MUTED).pack(pady=(0, 8))
+        from tkinter.ttk import Treeview
+        self.cmd_tree = Treeview(
+            left_panel, columns=("name",), show="tree headings",
+            selectmode="browse", style="VCH.Treeview")
+        self.cmd_tree.heading("#0", text="Группа")
+        self.cmd_tree.column("#0", width=110, minwidth=80)
+        self.cmd_tree.heading("name", text="Команда — триггеры")
+        self.cmd_tree.column("name", width=230, minwidth=140)
+        self.cmd_tree.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.cmd_tree.bind("<<TreeviewSelect>>", self._on_cmd_tree_select)
+        self.cmd_tree.bind("<Double-1>", lambda _e: self.edit_selected_command())
+        self._style_cmd_tree()
         self._refresh_cmd_list()
         cmd_buttons = ctk.CTkFrame(left_panel, fg_color="transparent")
         cmd_buttons.pack(fill="x", padx=10, pady=(0, 5))
@@ -2259,7 +2826,8 @@ class App(ctk.CTk):
                       fg_color="#A6953E", hover_color="#8a7a30", width=100).pack(side="left", padx=2)
         ctk.CTkButton(edit_frame, text="🗑️ Удалить", command=self.delete_selected_command,
                       fg_color="#E03E3E", hover_color="#b83232", width=90).pack(side="left", padx=2)
-        right_panel = ctk.CTkFrame(main_frame, fg_color="#1a1a2e", corner_radius=10)
+        right_panel = ctk.CTkFrame(main_frame, fg_color=UI_CARD, corner_radius=10)
+        self._right_panel = right_panel
         splitter = ResizableSplitter(main_frame, left_panel, right_panel)
         splitter.pack(side="left", fill="y")
         right_panel.pack(side="left", fill="both", expand=True)
@@ -2269,17 +2837,86 @@ class App(ctk.CTk):
         self.log_box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    # Группы дерева команд: явное поле group у команды или по типу действия
+    _CMD_GROUPS = {
+        "text": "💬 Реплики",
+        "program": "🚀 Программы",
+        "hotkey": "⌨️ Горячие клавиши",
+        "window_close": "🪟 Окна",
+        "window_focus": "🪟 Окна",
+        "variable_set": "🔧 Переменные",
+        "variable_increment": "🔧 Переменные",
+    }
+
+    @classmethod
+    def _command_group(cls, cmd):
+        explicit = str(cmd.get("group") or cmd.get("category") or "").strip()
+        if explicit:
+            return explicit
+        return cls._CMD_GROUPS.get(str(cmd.get("action", "")), "📁 Прочее")
+
+    def _style_cmd_tree(self):
+        tree = getattr(self, "cmd_tree", None)
+        if tree is None:
+            return
+        try:
+            from tkinter.ttk import Style
+            style = Style(tree)
+            try:
+                style.theme_use("clam")
+            except Exception:
+                pass
+            style.configure("VCH.Treeview", background=UI_INNER, fieldbackground=UI_INNER,
+                            foreground=UI_TEXT, rowheight=26, borderwidth=0, font=("Arial", 10))
+            style.configure("VCH.Treeview.Heading", background=UI_CARD,
+                            foreground=UI_MUTED, font=("Arial", 10, "bold"), relief="flat")
+            style.map("VCH.Treeview", background=[("selected", "#2F6FED")],
+                      foreground=[("selected", "#ffffff")])
+            style.map("VCH.Treeview.Heading", background=[("active", UI_CARD)])
+        except Exception:
+            pass
+
+    def _on_cmd_tree_select(self, _event=None):
+        tree = getattr(self, "cmd_tree", None)
+        if tree is None:
+            return
+        selection = tree.selection()
+        if not selection:
+            return
+        item_id = str(selection[0])
+        if item_id.startswith("cmd_"):
+            num = int(item_id[4:]) + 1
+            self.edit_cmd_num.delete(0, "end")
+            self.edit_cmd_num.insert(0, str(num))
+
     def _refresh_cmd_list(self):
-        self.cmd_listbox.delete("1.0", "end")
-        for i, cmd in enumerate(self.cmd_mgr.commands, 1):
+        tree = getattr(self, "cmd_tree", None)
+        if tree is None:
+            return
+        for item in tree.get_children():
+            tree.delete(item)
+        groups = {}
+        order = []
+        for idx, cmd in enumerate(self.cmd_mgr.commands):
             if not isinstance(cmd, dict):
                 continue
-            triggers = ", ".join(cmd.get("triggers", []))
-            action = cmd.get("action", "?")
-            name = cmd.get("name", f"Команда {i}")
-            self.cmd_listbox.insert("end", f"{i}. {name}\n")
-            self.cmd_listbox.insert("end", f"   Триггеры: {triggers}\n")
-            self.cmd_listbox.insert("end", f"   Действие: {action}\n\n")
+            group = self._command_group(cmd)
+            if group not in groups:
+                groups[group] = []
+                order.append(group)
+            groups[group].append((idx, cmd))
+        for group in order:
+            items = groups[group]
+            group_id = f"grp_{order.index(group)}"
+            tree.insert("", "end", iid=group_id,
+                        text=f"{group} ({len(items)})", open=True)
+            for idx, cmd in items:
+                triggers = ", ".join(cmd.get("triggers", []))
+                name = cmd.get("name", f"Команда {idx + 1}")
+                label = f"{idx + 1}. {name}"
+                if triggers:
+                    label += f"  —  {triggers}"
+                tree.insert(group_id, "end", iid=f"cmd_{idx}", text="", values=(label,))
 
     def edit_selected_command(self):
         num_str = self.edit_cmd_num.get().strip()
@@ -2333,6 +2970,8 @@ class App(ctk.CTk):
         form = self._build_smart_command_form(
             win, default_phrase=default_phrase, default_action=default_action)
         form["name_var"].set(cmd.get("name", ""))
+        if "group_var" in form:
+            form["group_var"].set(str(cmd.get("group", "") or ""))
         action = cmd.get("action", "text")
         if action == "text":
             form["param_var"].set(cmd.get("text", ""))
@@ -2369,7 +3008,7 @@ class App(ctk.CTk):
     def _greet(self):
         assistant_name = self.settings_manager.get("assistant_name", ASSISTANT_NAME)
         llm_on = self.settings_manager.get("llm_enabled", False)
-        llm_ok = llm_on and self.llm_mgr.is_available()
+        llm_ok = llm_on and self.llm_mgr.is_any_available()
         if self.tts_enabled:
             if llm_ok:
                 self.tts.say(f"Система активна. Я {assistant_name}. Мозг подключён.")
@@ -2406,6 +3045,8 @@ class App(ctk.CTk):
         self.engine.start()
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
+        if hasattr(self, "status_label"):
+            self.status_label.configure(text="🎙️ Слушаю…", text_color="#2CC985")
         self.log("🎙️ Распознавание запущено", "success")
 
     def stop_listening(self):
@@ -2414,6 +3055,8 @@ class App(ctk.CTk):
             self.engine = None
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
+        if hasattr(self, "status_label"):
+            self.status_label.configure(text="⏹ Остановлено", text_color=UI_MUTED)
         self.log("⏸️ Распознавание остановлено", "warning")
 
     def _build_smart_command_form(self, win, default_phrase="", default_action="text"):
@@ -2424,6 +3067,11 @@ class App(ctk.CTk):
         ctk.CTkLabel(win, text="Триггеры (через запятую):",
                      font=("Arial", 11)).pack(anchor="w", padx=30)
         ctk.CTkEntry(win, textvariable=triggers_var, width=400).pack(pady=5)
+        group_var = ctk.StringVar()
+        ctk.CTkLabel(win, text="Группа в дереве (необязательно):",
+                     font=("Arial", 11)).pack(anchor="w", padx=30)
+        ctk.CTkEntry(win, textvariable=group_var, width=400,
+                     placeholder_text="Пусто — группа по типу действия").pack(pady=5)
         action_var = ctk.StringVar(value=default_action)
         ctk.CTkLabel(win, text="Действие:", font=("Arial", 11)).pack(anchor="w", padx=30)
         action_combo = ctk.CTkComboBox(
@@ -2442,7 +3090,7 @@ class App(ctk.CTk):
         browse_btn.pack(side="left")
         hint_label = ctk.CTkLabel(
             win, text="💡 Выбери действие — подсказка изменится",
-            font=("Arial", 10), text_color="#95A5A6")
+            font=("Arial", 10), text_color=UI_MUTED)
         hint_label.pack(anchor="w", padx=30, pady=(0, 10))
         window_titles = get_open_windows_titles()
         window_var = ctk.StringVar()
@@ -2485,6 +3133,8 @@ class App(ctk.CTk):
             cmd = {"name": name_var.get(),
                    "triggers": [t.strip() for t in triggers_var.get().split(",") if t.strip()],
                    "action": action_var.get()}
+            if group_var.get().strip():
+                cmd["group"] = group_var.get().strip()
             action = action_var.get()
             if action == "text":
                 cmd["text"] = param_var.get()
@@ -2497,7 +3147,8 @@ class App(ctk.CTk):
                 cmd["title"] = window_title if window_title else param_var.get()
             return cmd
         return {"name_var": name_var, "triggers_var": triggers_var, "action_var": action_var,
-                "param_var": param_var, "window_var": window_var, "save_cmd": save_cmd}
+                "param_var": param_var, "window_var": window_var, "group_var": group_var,
+                "save_cmd": save_cmd}
 
     def open_learning(self):
         win = ctk.CTkToplevel(self)
@@ -2510,16 +3161,16 @@ class App(ctk.CTk):
             win,
             text=f"Фразы, которые ты повторяешь, но для которых нет команд.\n"
                  f"Порог: {LEARNING_THRESHOLD}+ повторений",
-            font=("Arial", 10), text_color="#95A5A6").pack(pady=(0, 10))
+            font=("Arial", 10), text_color=UI_MUTED).pack(pady=(0, 10))
         stats = self.learning_mgr.get_stats()
-        stats_frame = ctk.CTkFrame(win, fg_color="#1a1a2e", corner_radius=10)
+        stats_frame = ctk.CTkFrame(win, fg_color=UI_CARD, corner_radius=10)
         stats_frame.pack(fill="x", padx=20, pady=5)
         ctk.CTkLabel(
             stats_frame,
             text=f"📊 Всего: {stats['total']} | Уникальных: {stats['unique']} | "
                  f"Готовы: {stats['frequent']}",
             font=("Arial", 11)).pack(pady=10)
-        list_frame = ctk.CTkFrame(win, fg_color="#1a1a2e", corner_radius=10)
+        list_frame = ctk.CTkFrame(win, fg_color=UI_CARD, corner_radius=10)
         list_frame.pack(fill="both", expand=True, padx=20, pady=10)
         ctk.CTkLabel(list_frame, text="📌 Частые фразы:",
                      font=("Arial", 12, "bold"), text_color="#4A9EFF").pack(
@@ -2531,10 +3182,10 @@ class App(ctk.CTk):
             ctk.CTkLabel(
                 scroll,
                 text="Пока нет фраз, повторявшихся 3+ раза.\nГовори с Синтетикой.",
-                font=("Arial", 11), text_color="#95A5A6").pack(pady=30)
+                font=("Arial", 11), text_color=UI_MUTED).pack(pady=30)
         else:
             for phrase, count, last_ts, variants in frequent:
-                row = ctk.CTkFrame(scroll, fg_color="#0f0f1e", corner_radius=8)
+                row = ctk.CTkFrame(scroll, fg_color=UI_INNER, corner_radius=8)
                 row.pack(fill="x", pady=5)
                 info_frame = ctk.CTkFrame(row, fg_color="transparent")
                 info_frame.pack(side="left", fill="both", expand=True, padx=10, pady=8)
@@ -2543,7 +3194,7 @@ class App(ctk.CTk):
                 ctk.CTkLabel(
                     info_frame,
                     text=f"Повторений: {count} | Последний: {last_ts[:16] if last_ts else '?'}",
-                    font=("Arial", 10), text_color="#95A5A6", anchor="w").pack(anchor="w")
+                    font=("Arial", 10), text_color=UI_MUTED, anchor="w").pack(anchor="w")
                 btn_frame = ctk.CTkFrame(row, fg_color="transparent")
                 btn_frame.pack(side="right", padx=10, pady=8)
                 def make_create(p):
@@ -2637,19 +3288,54 @@ class App(ctk.CTk):
     def open_settings(self):
         win = ctk.CTkToplevel(self)
         win.title("Настройки")
-        win.geometry("620x950")
+        win.geometry("760x780")
+        win.minsize(680, 560)
         win.transient(self)
         ctk.CTkLabel(win, text="⚙️ Настройки",
-                     font=("Arial", 16, "bold")).pack(pady=(15, 5))
-        scroll = ctk.CTkScrollableFrame(win, fg_color="transparent")
-        scroll.pack(fill="both", expand=True, padx=10, pady=5)
+                     font=("Arial", 16, "bold")).pack(pady=(12, 5))
+        # Вкладки вместо одной длинной страницы: секции ниже по ходу кода
+        # переключают переменную scroll на нужный контейнер вкладки.
+        tabview = ctk.CTkTabview(win)
+        tabview.pack(fill="both", expand=True, padx=10, pady=5)
+        _tab_names = ["Основные", "LLM", "Голос", "Плагины", "Данные", "Лог"]
+        _tab_frames = {name: tabview.add(name) for name in _tab_names}
+        scrolls = {}
+        for _name, _tab in _tab_frames.items():
+            if _name == "Лог":
+                scrolls[_name] = _tab
+            else:
+                _sf = ctk.CTkScrollableFrame(_tab, fg_color="transparent")
+                _sf.pack(fill="both", expand=True)
+                scrolls[_name] = _sf
+        scroll = scrolls["Основные"]
 
         # === ОБЩИЕ ===
-        general_frame = ctk.CTkFrame(scroll, fg_color="#1a1a2e", corner_radius=10)
+        general_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
         general_frame.pack(fill="x", padx=20, pady=10)
         ctk.CTkLabel(general_frame, text="🔧 Общие",
                      font=("Arial", 13, "bold"), text_color="#4A9EFF").pack(
             anchor="w", padx=15, pady=(10, 5))
+        theme_names = {"dark": "Тёмная", "light": "Светлая", "system": "Системная"}
+        theme_keys = {v: k for k, v in theme_names.items()}
+        theme_var = ctk.StringVar(
+            value=theme_names.get(str(self.settings_manager.get("theme", "dark")), "Тёмная"))
+        theme_row = ctk.CTkFrame(general_frame, fg_color="transparent")
+        theme_row.pack(fill="x", padx=15, pady=3)
+        ctk.CTkLabel(theme_row, text="Тема оформления:", font=("Arial", 11)).pack(side="left", padx=5)
+
+        def _on_theme_changed(choice):
+            key = theme_keys.get(choice, "dark")
+            self.settings_manager.set("theme", key)
+            self._apply_theme(key)
+            # Перестроить открытое окно настроек с новой палитрой карточек
+            for widget in self.winfo_children():
+                if isinstance(widget, ctk.CTkToplevel):
+                    widget.destroy()
+            self.open_settings()
+
+        ctk.CTkComboBox(theme_row, variable=theme_var,
+                        values=list(theme_names.values()), width=160,
+                        command=_on_theme_changed).pack(side="left", padx=5)
         autostart_var = ctk.BooleanVar(value=self.settings_manager.get("autostart", False))
         ctk.CTkCheckBox(general_frame, text="Запускать при входе в систему",
                         variable=autostart_var,
@@ -2667,7 +3353,7 @@ class App(ctk.CTk):
             anchor="w", padx=15, pady=(3, 10))
 
         # === ИМЯ АССИСТЕНТА ===
-        name_frame = ctk.CTkFrame(scroll, fg_color="#1a1a2e", corner_radius=10)
+        name_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
         name_frame.pack(fill="x", padx=20, pady=10)
         ctk.CTkLabel(name_frame, text="🤖 Имя ассистента",
                      font=("Arial", 13, "bold"), text_color="#4A9EFF").pack(
@@ -2694,8 +3380,9 @@ class App(ctk.CTk):
         ctk.CTkButton(name_frame, text="💾 Сохранить имя", command=save_name,
                       width=150, fg_color="#2CC985").pack(anchor="w", padx=15, pady=(10, 10))
 
+        scroll = scrolls["LLM"]
         # === ДВИЖОК LLM (НОВЫЙ БЛОК) ===
-        llm_backend_frame = ctk.CTkFrame(scroll, fg_color="#1a1a2e", corner_radius=10)
+        llm_backend_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
         llm_backend_frame.pack(fill="x", padx=20, pady=10)
         ctk.CTkLabel(llm_backend_frame, text="🧠 Движок LLM",
                      font=("Arial", 13, "bold"), text_color="#4A9EFF").pack(
@@ -2735,6 +3422,13 @@ class App(ctk.CTk):
         status_label = ctk.CTkLabel(llm_backend_frame, text="Статус: неизвестно",
                                     font=("Arial", 11))
         status_label.pack(anchor="w", padx=15, pady=5)
+
+        fallback_var = ctk.BooleanVar(
+            value=bool(self.settings_manager.get("llm_auto_fallback", True)))
+        ctk.CTkCheckBox(
+            llm_backend_frame,
+            text="Авто-фолбэк: если основной движок недоступен (нет интернета) — использовать локальную Ollama (Qwen)",
+            variable=fallback_var).pack(anchor="w", padx=15, pady=3)
 
         def check_connection():
             if self.llm_mgr.is_available():
@@ -2781,7 +3475,7 @@ class App(ctk.CTk):
         backend_combo.configure(command=on_backend_changed)
 
         # === НАСТРОЙКИ АГЕНТА ===
-        llm_frame = ctk.CTkFrame(scroll, fg_color="#1a1a2e", corner_radius=10)
+        llm_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
         llm_frame.pack(fill="x", padx=20, pady=10)
         ctk.CTkLabel(llm_frame, text="⚙️ Настройки агента",
                      font=("Arial", 13, "bold"), text_color="#4A9EFF").pack(
@@ -2824,12 +3518,14 @@ class App(ctk.CTk):
             self.settings_manager.set("llm_api_key", api_key_var.get())
             self.settings_manager.set("llm_model", model_var.get())
             self.settings_manager.set("llm_confidence", conf_var.get())
+            self.settings_manager.set("llm_auto_fallback", fallback_var.get())
             # Обновляем РЕАЛЬНЫЕ атрибуты клиента
             self.llm_mgr.backend = backend_var.get()
             self.llm_mgr.base_url = url_var.get() or LLMManager.BACKENDS.get(
                 backend_var.get(), {}).get("url", "")
             self.llm_mgr.api_key = api_key_var.get()
             self.llm_mgr.model = model_var.get()
+            self.llm_mgr.auto_fallback = fallback_var.get()
             self.llm_mgr._warmup_done = False
             self.settings_log_msg(
                 f"✅ LLM сохранён: бэкенд={backend_var.get()}, модель={model_var.get()}")
@@ -2862,8 +3558,9 @@ class App(ctk.CTk):
             self.settings_manager.set("dialog_timeout", int(v)),
             setattr(self.cmd_mgr, '_dialog_timeout', int(v))))
 
+        scroll = scrolls["Данные"]
         # === ПАМЯТЬ И КЭШ ===
-        memory_frame = ctk.CTkFrame(scroll, fg_color="#1a1a2e", corner_radius=10)
+        memory_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
         memory_frame.pack(fill="x", padx=20, pady=10)
         ctk.CTkLabel(memory_frame, text="💾 Память и кэш",
                      font=("Arial", 13, "bold"), text_color="#4A9EFF").pack(
@@ -2881,12 +3578,39 @@ class App(ctk.CTk):
                                        self.settings_log_msg("🗑️ Кэш очищен")),
                       width=150, fg_color="#6B4E9E").pack(side="left", padx=2)
 
+        scroll = scrolls["Голос"]
         # === TTS ===
-        tts_frame = ctk.CTkFrame(scroll, fg_color="#1a1a2e", corner_radius=10)
+        tts_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
         tts_frame.pack(fill="x", padx=20, pady=10)
-        ctk.CTkLabel(tts_frame, text="🔊 Голос (Silero TTS)",
+        ctk.CTkLabel(tts_frame, text="🔊 Голос (TTS)",
                      font=("Arial", 13, "bold"), text_color="#4A9EFF").pack(
             anchor="w", padx=15, pady=(10, 5))
+        engine_select_frame = ctk.CTkFrame(tts_frame, fg_color="transparent")
+        engine_select_frame.pack(fill="x", padx=15, pady=5)
+        ctk.CTkLabel(engine_select_frame, text="Движок TTS:", font=("Arial", 11)).pack(side="left", padx=5)
+        current_engine = self.settings_manager.get("tts_engine", "silero")
+        engine_display = {"silero": "Silero", "piper": "Piper"}.get(current_engine, "Silero")
+        engine_var = ctk.StringVar(value=engine_display)
+        ctk.CTkComboBox(engine_select_frame, variable=engine_var,
+                        values=["Silero", "Piper"], width=200).pack(side="left", padx=5)
+        piper_row = ctk.CTkFrame(tts_frame, fg_color="transparent")
+        piper_row.pack(fill="x", padx=15, pady=3)
+        ctk.CTkLabel(piper_row, text="Piper голос (.onnx):", font=("Arial", 11)).pack(side="left", padx=5)
+        piper_model_var = ctk.StringVar(
+            value=str(self.settings_manager.get("tts_piper_model", "")))
+        ctk.CTkEntry(piper_row, textvariable=piper_model_var, width=300).pack(side="left", padx=5)
+        ctk.CTkLabel(tts_frame,
+                     text="Пусто — голос ищется в папке piper/ рядом с программой (ru_RU-*.onnx). Piper ставится: pip install piper-tts",
+                     font=("Arial", 10), text_color=UI_MUTED).pack(anchor="w", padx=15, pady=(0, 3))
+        def save_tts_engine():
+            engine_key = "piper" if engine_var.get() == "Piper" else "silero"
+            self.settings_manager.set("tts_engine", engine_key)
+            self.settings_manager.set("tts_piper_model", piper_model_var.get().strip())
+            self.tts.set_engine(engine_key, piper_model=piper_model_var.get().strip())
+            self.settings_log_msg(f"✅ TTS-движок: {engine_var.get()}")
+
+        ctk.CTkButton(tts_frame, text="💾 Сохранить движок TTS", command=save_tts_engine,
+                      width=220, fg_color="#2CC985").pack(anchor="w", padx=15, pady=(3, 5))
         voice_select_frame = ctk.CTkFrame(tts_frame, fg_color="transparent")
         voice_select_frame.pack(fill="x", padx=15, pady=5)
         ctk.CTkLabel(voice_select_frame, text="Голос:", font=("Arial", 11)).pack(side="left", padx=5)
@@ -2902,7 +3626,7 @@ class App(ctk.CTk):
             anchor="w", padx=15, pady=(5, 10))
 
         # === РАСПОЗНАВАНИЕ ЛИЦА ===
-        face_frame = ctk.CTkFrame(scroll, fg_color="#1a1a2e", corner_radius=10)
+        face_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
         face_frame.pack(fill="x", padx=20, pady=10)
         ctk.CTkLabel(face_frame, text="📷 Распознавание лица",
                      font=("Arial", 13, "bold"), text_color="#4A9EFF").pack(
@@ -2919,7 +3643,7 @@ class App(ctk.CTk):
                       width=120, fg_color="#1F6AA5").pack(side="left")
 
         # === ГОЛОСОВАЯ БИОМЕТРИЯ ===
-        voice_bio_frame = ctk.CTkFrame(scroll, fg_color="#1a1a2e", corner_radius=10)
+        voice_bio_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
         voice_bio_frame.pack(fill="x", padx=20, pady=10)
         ctk.CTkLabel(voice_bio_frame, text="🎤 Голосовая биометрия",
                      font=("Arial", 13, "bold"), text_color="#4A9EFF").pack(
@@ -2937,8 +3661,9 @@ class App(ctk.CTk):
         ctk.CTkButton(btn_row2, text="🔐 Challenge", command=self.test_challenge_response,
                       width=120, fg_color="#A6953E").pack(side="left", padx=(5, 0))
 
+        scroll = scrolls["Плагины"]
         # === ПЛАГИНЫ ===
-        plugins_frame = ctk.CTkFrame(scroll, fg_color="#1a1a2e", corner_radius=10)
+        plugins_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
         plugins_frame.pack(fill="x", padx=20, pady=10)
         ctk.CTkLabel(plugins_frame, text="🧩 Плагины",
                      font=("Arial", 13, "bold"), text_color="#4A9EFF").pack(
@@ -2952,36 +3677,39 @@ class App(ctk.CTk):
         plugins_list_frame.pack(fill="x", padx=15, pady=(5, 10))
         if self.plugin_loader and self.plugin_loader.loaded_plugins:
             for plugin_name, plugin in self.plugin_loader.loaded_plugins.items():
-                row = ctk.CTkFrame(plugins_list_frame, fg_color="#0f0f1e", corner_radius=8)
+                row = ctk.CTkFrame(plugins_list_frame, fg_color=UI_INNER, corner_radius=8)
                 row.pack(fill="x", pady=3)
                 info = ctk.CTkFrame(row, fg_color="transparent")
                 info.pack(side="left", fill="both", expand=True, padx=10, pady=8)
                 ctk.CTkLabel(info, text=f"🧩 {plugin.name} v{plugin.version}",
                              font=("Arial", 12, "bold"), anchor="w").pack(anchor="w")
                 ctk.CTkLabel(info, text=f"{plugin.description} (автор: {plugin.author})",
-                             font=("Arial", 10), text_color="#95A5A6", anchor="w").pack(anchor="w")
+                             font=("Arial", 10), text_color=UI_MUTED, anchor="w").pack(anchor="w")
                 btns = ctk.CTkFrame(row, fg_color="transparent")
                 btns.pack(side="right", padx=10, pady=8)
-                if plugin.get_config_schema():
-                    def make_settings(pn=plugin_name):
-                        def _open():
-                            self._open_plugin_settings(pn)
-                        return _open
-                    ctk.CTkButton(btns, text="⚙️", command=make_settings(),
-                                  width=40, fg_color="#A6953E").pack(side="left", padx=2)
+                # Кнопки «Изменить»/«Удалить» — у КАЖДОГО плагина без условий:
+                # список строится циклом по loaded_plugins, поэтому будущие
+                # плагины получают их автоматически.
+                def make_settings(pn=plugin_name):
+                    def _open():
+                        self._open_plugin_settings(pn)
+                    return _open
+                ctk.CTkButton(btns, text="✏️ Изменить", command=make_settings(),
+                              width=90, fg_color="#A6953E").pack(side="left", padx=2)
                 def make_delete(pn=plugin_name):
                     def _del():
                         self._uninstall_plugin(pn)
                     return _del
-                ctk.CTkButton(btns, text="🗑️", command=make_delete(),
-                              width=40, fg_color="#E03E3E").pack(side="left", padx=2)
+                ctk.CTkButton(btns, text="🗑️ Удалить", command=make_delete(),
+                              width=90, fg_color="#E03E3E").pack(side="left", padx=2)
         else:
             ctk.CTkLabel(plugins_list_frame,
                          text="Плагины не установлены. Нажми '📦 Установить плагин из ZIP'.",
-                         font=("Arial", 11), text_color="#95A5A6").pack(pady=10)
+                         font=("Arial", 11), text_color=UI_MUTED).pack(pady=10)
 
+        scroll = scrolls["Лог"]
         # === ЛОГ ===
-        log_frame = ctk.CTkFrame(scroll, fg_color="#1a1a2e", corner_radius=10)
+        log_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
         log_frame.pack(fill="both", expand=True, padx=20, pady=10)
         ctk.CTkLabel(log_frame, text="📋 Лог:", font=("Arial", 12, "bold")).pack(
             anchor="w", padx=15, pady=(10, 5))
@@ -3203,6 +3931,11 @@ class App(ctk.CTk):
             return
         plugin = self.plugin_loader.get_plugin(plugin_name)
         if not plugin:
+            return
+        if not plugin.get_config_schema():
+            import tkinter.messagebox as mb
+            mb.showinfo("Настройки плагина",
+                        f"У плагина '{plugin.name}' нет настраиваемых параметров.")
             return
         win = ctk.CTkToplevel(self)
         win.title(f"⚙️ Настройки: {plugin.name}")

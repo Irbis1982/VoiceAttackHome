@@ -24,5 +24,14 @@ duckduckgo-search==6.3.0
 deepface==0.0.92
 setuptools==69.5.1
 
+# Piper TTS (альтернативный движок голоса; голос .onnx кладётся в piper/)
+piper-tts==1.9.2
+
+# XTTS v2 (клонирование голоса по образцу; тяжёлая зависимость, модель ~2 ГБ
+# скачивается при первом запуске; лицензия Coqui XTTS — некоммерческая)
+# Проверено в venv: coqui-tts 0.29.0 + torchaudio 2.11.1 + torchcodec (extra codec).
+coqui-tts[codec]==0.29.0
+torchaudio==2.11.1
+
 # Плагины (если будут зависимости)
 # plugins/file_manager - использует только стандартные библиотеки

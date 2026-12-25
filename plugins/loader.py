@@ -78,10 +78,14 @@ class PluginLoader:
             plugin = plugin_class(self.app, plugin_dir)
             plugin.on_load()
             
-            # Регистрируем инструменты с привязкой к плагину
+            # Регистрируем инструменты с привязкой к плагину и их обработчики
             tools = plugin.get_tools()
+            handlers = plugin.get_tool_handlers() or {}
             for tool in tools:
-                self.app.tool_mgr.register_tool(tool, plugin_name=plugin.name)
+                tool_name = tool.get("function", {}).get("name")
+                self.app.tool_mgr.register_tool(
+                    tool, plugin_name=plugin.name,
+                    handler=handlers.get(tool_name))
             
             # Сохраняем в словарь
             self.loaded_plugins[plugin.name] = plugin

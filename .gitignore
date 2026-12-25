@@ -10,6 +10,7 @@ rust_bridge/target/
 
 # Локальные модели и сторонние бинарники
 vosk-model-small-ru-0.22/
+piper/
 OllamaSetup.exe
 *.exe
 *.zip

@@ -4,7 +4,7 @@ from PyInstaller.utils.hooks import copy_metadata
 
 datas = []
 binaries = []
-hiddenimports = ['plugins', 'plugins.file_manager', 'plugins.loader', 'plugins.base_plugin', 'vad', 'managers', 'omegaconf', 'hydra', 'hydra.core', 'hydra.utils', 'torchaudio']
+hiddenimports = ['plugins', 'plugins.file_manager', 'plugins.pc_control', 'plugins.macros', 'plugins.media_control', 'plugins.app_catalog', 'plugins.reminders', 'plugins.loader', 'plugins.base_plugin', 'vad', 'managers', 'omegaconf', 'hydra', 'hydra.core', 'hydra.utils', 'torchaudio']
 datas += copy_metadata('gdown')
 datas += copy_metadata('deepface')
 tmp_ret = collect_all('torch')

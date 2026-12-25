@@ -140,6 +140,14 @@ class FileManagerPlugin(BasePlugin):
             },
         ]
 
+    def get_tool_handlers(self):
+        return {
+            "list_files": lambda a: list_files(a.get("path"), plugin=self),
+            "read_file": lambda a: read_file(a.get("path"), plugin=self),
+            "write_file": lambda a: write_file(a.get("path"), a.get("content"), plugin=self),
+            "create_folder": lambda a: create_folder(a.get("path"), plugin=self),
+        }
+
     def get_config_schema(self):
         return {
             "default_path": {
