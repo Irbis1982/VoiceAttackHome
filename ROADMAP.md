@@ -20,6 +20,11 @@
       вернули Invalid credential, агент дорисовал логотип программно (PIL) —
       `assets/logo_new.png`.
 
+- [x] Отдельный репозиторий плагинов [VoiceControlHome-Plugins](https://github.com/Irbis1982/VoiceControlHome-Plugins)
+      + каталог в приложении (Настройки → Плагины → «Обновить каталог»:
+      index.json с GitHub, ZIP из Releases, проверка SHA-256, установка/обновление;
+      проверено живым обновлением каталога — 5 плагинов)
+
 ## В работе
 
 - [x] Плагин макросов и горячих клавиш (`macros`): hotkey, press, type, click, scroll,

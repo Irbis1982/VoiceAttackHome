@@ -92,6 +92,9 @@ CACHE_DIR = DATA_DIR / "cache"
 FACTS_FILE = MEMORY_DIR / "facts.json"
 PROFILE_FILE = MEMORY_DIR / "profile.json"
 CACHE_FILE = CACHE_DIR / "cache.json"
+PLUGIN_CATALOG_URL = ("https://raw.githubusercontent.com/Irbis1982/"
+                      "VoiceControlHome-Plugins/main/index.json")
+PLUGIN_CATALOG_CACHE = DATA_DIR / "plugin_catalog_cache.json"
 
 # ============================================================
 # ТЕМА ОФОРМЛЕНИЯ (dark | light | system)
@@ -3707,6 +3710,18 @@ class App(ctk.CTk):
                          text="Плагины не установлены. Нажми '📦 Установить плагин из ZIP'.",
                          font=("Arial", 11), text_color=UI_MUTED).pack(pady=10)
 
+        # === КАТАЛОГ ПЛАГИНОВ НА GITHUB ===
+        catalog_header = ctk.CTkFrame(plugins_frame, fg_color="transparent")
+        catalog_header.pack(fill="x", padx=15, pady=(10, 5))
+        ctk.CTkLabel(catalog_header, text="🌐 Каталог на GitHub",
+                     font=("Arial", 12, "bold"), text_color="#4A9EFF").pack(side="left")
+        ctk.CTkButton(catalog_header, text="🔄 Обновить каталог",
+                      command=self._plugin_catalog_refresh,
+                      fg_color="#1F6AA5", width=180).pack(side="right", padx=2)
+        self.plugin_catalog_frame = ctk.CTkFrame(plugins_frame, fg_color="transparent")
+        self.plugin_catalog_frame.pack(fill="x", padx=15, pady=(0, 10))
+        self._render_plugin_catalog(self._load_cached_catalog())
+
         scroll = scrolls["Лог"]
         # === ЛОГ ===
         log_frame = ctk.CTkFrame(scroll, fg_color=UI_CARD, corner_radius=10)
@@ -3886,6 +3901,145 @@ class App(ctk.CTk):
 
     def _on_event(self, event_type, data):
         self.log(f"📡 Событие: {event_type} - {data.get('title', data.get('process', ''))}", "info")
+
+    # ---------- Каталог плагинов на GitHub ----------
+
+    def _load_cached_catalog(self):
+        try:
+            if PLUGIN_CATALOG_CACHE.exists():
+                data = json.loads(PLUGIN_CATALOG_CACHE.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("plugins"), list):
+                    return data
+        except Exception:
+            pass
+        return None
+
+    def _fetch_plugin_catalog(self):
+        resp = requests.get(PLUGIN_CATALOG_URL, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict) or not isinstance(data.get("plugins"), list):
+            raise ValueError("Неверный формат каталога плагинов")
+        PLUGIN_CATALOG_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        PLUGIN_CATALOG_CACHE.write_text(
+            json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        return data
+
+    def _plugin_catalog_refresh(self):
+        import tkinter.messagebox as mb
+        try:
+            data = self._fetch_plugin_catalog()
+        except Exception as e:
+            self.settings_log_msg(f"❌ Не удалось обновить каталог плагинов: {e}")
+            mb.showerror("Каталог плагинов", f"Не удалось загрузить каталог с GitHub:\n{e}")
+            return
+        self.settings_log_msg(f"✅ Каталог плагинов обновлён: {len(data['plugins'])} шт.")
+        self._render_plugin_catalog(data)
+
+    def _installed_plugins_by_folder(self):
+        result = {}
+        if self.plugin_loader:
+            for plugin in self.plugin_loader.loaded_plugins.values():
+                folder = getattr(plugin, "plugin_dir", None)
+                if folder is not None:
+                    result[Path(folder).name] = plugin
+        return result
+
+    def _render_plugin_catalog(self, data):
+        frame = getattr(self, "plugin_catalog_frame", None)
+        if frame is None:
+            return
+        for widget in frame.winfo_children():
+            widget.destroy()
+        if not data or not data.get("plugins"):
+            ctk.CTkLabel(frame,
+                         text="Каталог ещё не загружен. Нажми «🔄 Обновить каталог».",
+                         font=("Arial", 11), text_color=UI_MUTED).pack(pady=8)
+            return
+        installed = self._installed_plugins_by_folder()
+        for entry in data["plugins"]:
+            folder = str(entry.get("folder") or entry.get("id") or "")
+            local = installed.get(folder)
+            row = ctk.CTkFrame(frame, fg_color=UI_INNER, corner_radius=8)
+            row.pack(fill="x", pady=3)
+            info = ctk.CTkFrame(row, fg_color="transparent")
+            info.pack(side="left", fill="both", expand=True, padx=10, pady=8)
+            ctk.CTkLabel(info, text=f"🧩 {entry.get('name', folder)} v{entry.get('version', '?')}",
+                         font=("Arial", 12, "bold"), anchor="w").pack(anchor="w")
+            ctk.CTkLabel(info, text=str(entry.get("description", "")),
+                         font=("Arial", 10), text_color=UI_MUTED, anchor="w").pack(anchor="w")
+            if local is None:
+                def make_install(e=entry):
+                    return lambda: self._install_plugin_from_catalog(e)
+                ctk.CTkButton(row, text="⬇️ Установить", command=make_install(),
+                              width=120, fg_color="#2CC985").pack(side="right", padx=10, pady=8)
+            elif str(getattr(local, "version", "")) != str(entry.get("version", "")):
+                def make_update(e=entry):
+                    return lambda: self._install_plugin_from_catalog(e)
+                ctk.CTkButton(row, text="🔄 Обновить", command=make_update(),
+                              width=120, fg_color="#E08A2C").pack(side="right", padx=10, pady=8)
+            else:
+                ctk.CTkLabel(row, text="✅ Установлен", font=("Arial", 11),
+                             text_color="#2CC985").pack(side="right", padx=10, pady=8)
+
+    def _install_plugin_from_catalog(self, entry):
+        import hashlib
+        import tkinter.messagebox as mb
+        if not self.plugin_loader:
+            mb.showerror("Ошибка", "Система плагинов недоступна")
+            return
+        name = entry.get("name") or entry.get("id") or "плагин"
+        folder = str(entry.get("folder") or entry.get("id") or "")
+        url = str(entry.get("download_url") or "")
+        if not folder or not url:
+            mb.showerror("Ошибка", "В каталоге нет ссылки для этого плагина")
+            return
+        installed = self._installed_plugins_by_folder().get(folder)
+        action_word = "Обновить" if installed else "Установить"
+        if not mb.askyesno(f"{action_word} плагин",
+                           f"{action_word} плагин '{name}' v{entry.get('version', '?')} "
+                           f"из каталога GitHub?\n\nПлагин выполнится с вашими правами "
+                           f"и сможет менять файлы на компьютере."):
+            return
+        try:
+            resp = requests.get(url, timeout=30)
+            resp.raise_for_status()
+            payload = resp.content
+        except Exception as e:
+            self.settings_log_msg(f"❌ Скачивание плагина не удалось: {e}")
+            mb.showerror("Ошибка", f"Не удалось скачать плагин:\n{e}")
+            return
+        if len(payload) > 5 * 1024 * 1024:
+            mb.showerror("Ошибка", "Файл плагина слишком большой (>5 МБ)")
+            return
+        expected_sha = str(entry.get("sha256") or "")
+        if expected_sha:
+            actual_sha = hashlib.sha256(payload).hexdigest()
+            if actual_sha.lower() != expected_sha.lower():
+                self.settings_log_msg("❌ Контрольная сумма плагина не совпала, установка отменена")
+                mb.showerror("Ошибка", "Контрольная сумма (SHA-256) не совпала. Установка отменена.")
+                return
+        zip_path = DATA_DIR / "plugin_download.zip"
+        try:
+            zip_path.parent.mkdir(parents=True, exist_ok=True)
+            zip_path.write_bytes(payload)
+        except Exception as e:
+            mb.showerror("Ошибка", f"Не удалось сохранить файл плагина:\n{e}")
+            return
+        if installed is not None:
+            if not self.plugin_loader.uninstall_plugin(installed.name):
+                mb.showerror("Ошибка", "Не удалось удалить старую версию плагина")
+                return
+        success = self.plugin_loader.install_plugin_from_zip(str(zip_path))
+        if success:
+            self.settings_log_msg(f"✅ Плагин '{name}' установлен из каталога")
+            for widget in self.winfo_children():
+                if isinstance(widget, ctk.CTkToplevel):
+                    widget.destroy()
+            self.open_settings()
+        else:
+            self.settings_log_msg(f"❌ Ошибка установки плагина '{name}'")
+            mb.showerror("Ошибка", "Не удалось установить плагин. См. лог.")
 
     def _install_plugin_from_zip(self):
         import tkinter.messagebox as mb

@@ -69,7 +69,9 @@ Inno Setup из `installer.iss`. Готовые сборки, venv и бинар
 - `managers.py` — менеджеры: переменные, события, лицо (DeepFace), голос
 - `vad.py` — фильтр голосовой активности
 - `editor.py` — редактор команд
-- `plugins/` — плагины (`file_manager` и др.)
+- `plugins/` — плагины (`file_manager` и др.); каталог плагинов отдельно:
+  [VoiceControlHome-Plugins](https://github.com/Irbis1982/VoiceControlHome-Plugins)
+  (в приложении: Настройки → Плагины → «🔄 Обновить каталог»)
 - `rust_bridge/` — Rust-модуль на PyO3 (мониторинг окон)
 - `commands.json` — команды по умолчанию
 
