@@ -1,5 +1,8 @@
 {
   "theme": "dark",
+  "autostart_listening": true,
+  "barge_in_stop": true,
+  "confirm_dangerous": true,
   "autostart": false,
   "start_minimized": false,
   "close_to_tray": true,

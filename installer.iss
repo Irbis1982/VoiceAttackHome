@@ -1,5 +1,5 @@
 #define MyAppName "VoiceControl Home"
-#define MyAppVersion "0.3beta"
+#define MyAppVersion "0.3.1"
 #define MyAppPublisher "Irbis"
 #define MyAppExeName "VoiceControlHome.exe"
 #define OllamaInstallDir "{localappdata}\Programs\Ollama"

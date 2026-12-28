@@ -1,4 +1,4 @@
-# main.py - VoiceControl Home v0.3beta: голосовой ассистент "Синтетика"
+# main.py - VoiceControl Home v0.3.1: голосовой ассистент "Синтетика"
 import os
 import sys
 import json
@@ -29,11 +29,7 @@ import pystray
 from PIL import Image, ImageDraw
 import tkinter.filedialog as filedialog
 import requests
-import torch
 import ctypes
-
-torch.set_num_threads(2)
-torch.set_num_interop_threads(1)
 
 from vosk import Model, KaldiRecognizer
 from managers import (
@@ -63,38 +59,23 @@ try:
 except Exception:
     pass
 
-# ============================================================
-# ОПРЕДЕЛЕНИЕ БАЗОВОЙ ПАПКИ
-# ============================================================
-if getattr(sys, "frozen", False) or "__compiled__" in globals():
-    if hasattr(sys, "_MEIPASS"):
-        BASE_DIR = Path(sys.executable).parent
-    else:
-        BASE_DIR = Path(sys.executable).parent
-else:
-    BASE_DIR = Path(__file__).parent
+from app_paths import (
+    APP_VERSION, ASSISTANT_NAME, BASE_DIR, CACHE_DIR, CACHE_FILE, COMMANDS_FILE,
+    DATA_DIR, FACTS_FILE, ICON_PATH, LEARNING_THRESHOLD, MEMORY_DIR,
+    PLUGIN_CATALOG_CACHE, PLUGIN_CATALOG_URL, PROFILE_FILE, SAMPLE_RATE,
+    SETTINGS_FILE, UNKNOWN_FILE, VOSK_MODEL_PATH, _migrate_old_data,
+)
+from tts_text import (
+    _fuzzy_contains, _humanize_for_tts, _number_to_words_ru, _split_text_for_tts,
+    normalize_for_tts,
+)
+from trigger_matcher import describe_command_triggers, match_command_triggers
+from settings_manager import SettingsManager
+from tts_engine import TTSManager
+from llm_manager import LLMManager
 
-# ============================================================
-# РАЗДЕЛЕНИЕ ПУТЕЙ: только чтение vs запись (APPDATA)
-# ============================================================
-APP_VERSION = "0.3beta"  # ещё тестируется, не релиз
-VOSK_MODEL_PATH = BASE_DIR / "vosk-model-small-ru-0.22"
-ICON_PATH = BASE_DIR / "VCH.ico"
-
-DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "VoiceControlHome"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-SETTINGS_FILE = DATA_DIR / "settings.json"
-COMMANDS_FILE = DATA_DIR / "commands.json"
-UNKNOWN_FILE = DATA_DIR / "unknown_phrases.json"
-MEMORY_DIR = DATA_DIR / "memory"
-CACHE_DIR = DATA_DIR / "cache"
-FACTS_FILE = MEMORY_DIR / "facts.json"
-PROFILE_FILE = MEMORY_DIR / "profile.json"
-CACHE_FILE = CACHE_DIR / "cache.json"
-PLUGIN_CATALOG_URL = ("https://raw.githubusercontent.com/Irbis1982/"
-                      "VoiceControlHome-Plugins/main/index.json")
-PLUGIN_CATALOG_CACHE = DATA_DIR / "plugin_catalog_cache.json"
+if _migrate_old_data():
+    print("📦 Данные перенесены в папку пользователя (APPDATA)")
 
 # ============================================================
 # ТЕМА ОФОРМЛЕНИЯ (dark | light | system)
@@ -108,13 +89,10 @@ UI_THEME_EFFECTIVE = "dark"  # фактическая светлая/тёмна�
 
 
 def _system_is_dark():
-    """Тёмная тема Windows по реестру (Personalize/AppsUseLightTheme)."""
+    """Тёмная ли системная тема (платформенно: реестр Windows / defaults macOS / gsettings Linux)."""
     try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
-            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-        return int(value) == 0
+        from platform_utils import system_is_dark
+        return system_is_dark()
     except Exception:
         return True
 
@@ -139,313 +117,8 @@ def _apply_theme_palette(theme):
 # ============================================================
 # МИГРАЦИЯ старых данных из папки программы в APPDATA
 # ============================================================
-def _migrate_old_data():
-    migrated = False
-    for old_file in [BASE_DIR / "settings.json", BASE_DIR / "commands.json",
-                     BASE_DIR / "unknown_phrases.json"]:
-        if old_file.exists() and not (DATA_DIR / old_file.name).exists():
-            try:
-                shutil.copy2(old_file, DATA_DIR / old_file.name)
-                migrated = True
-            except Exception:
-                pass
-    for old_dir_name in ["memory", "cache"]:
-        old_dir = BASE_DIR / old_dir_name
-        new_dir = DATA_DIR / old_dir_name
-        if old_dir.exists() and not new_dir.exists():
-            try:
-                shutil.copytree(old_dir, new_dir)
-                migrated = True
-            except Exception:
-                pass
-    return migrated
-
 if _migrate_old_data():
     print("📦 Данные перенесены в папку пользователя (APPDATA)")
-
-SAMPLE_RATE = 16000
-LEARNING_THRESHOLD = 3
-ASSISTANT_NAME = "Синтетика"
-
-
-# ============================================================
-# НОРМАЛИЗАЦИЯ ТЕКСТА ДЛЯ TTS
-# ============================================================
-def _number_to_words_ru(num):
-    if num < 0:
-        return "минус " + _number_to_words_ru(-num)
-    if num == 0:
-        return 'ноль'
-    units_m = ['', 'один', 'два', 'три', 'четыре', 'пять',
-               'шесть', 'семь', 'восемь', 'девять']
-    units_f = ['', 'одна', 'две', 'три', 'четыре', 'пять',
-               'шесть', 'семь', 'восемь', 'девять']
-    teens = ['десять', 'одиннадцать', 'двенадцать', 'тринадцать',
-             'четырнадцать', 'пятнадцать', 'шестнадцать',
-             'семнадцать', 'восемнадцать', 'девятнадцать']
-    tens = ['', '', 'двадцать', 'тридцать', 'сорок', 'пятьдесят',
-            'шестьдесят', 'семьдесят', 'восемьдесят', 'девяносто']
-    hundreds = ['', 'сто', 'двести', 'триста', 'четыреста', 'пятьсот',
-                'шестьсот', 'семьсот', 'восемьсот', 'девятьсот']
-
-    def _plural_form(n, forms):
-        n = abs(n) % 100
-        if 10 < n < 20:
-            return forms[2]
-        n = n % 10
-        if n == 1:
-            return forms[0]
-        if 2 <= n <= 4:
-            return forms[1]
-        return forms[2]
-
-    def _process_group(n, is_thousands=False):
-        if n == 0:
-            return []
-        words = []
-        units = units_f if is_thousands else units_m
-        if n >= 100:
-            words.append(hundreds[n // 100])
-            n %= 100
-        if 10 <= n < 20:
-            words.append(teens[n - 10])
-            n = 0
-        elif n >= 20:
-            words.append(tens[n // 10])
-            n %= 10
-        if n > 0:
-            words.append(units[n])
-        return words
-
-    groups = []
-    n = num
-    while n > 0:
-        groups.append(n % 1000)
-        n //= 1000
-    scale_names = [
-        None,
-        ('тысяча', 'тысячи', 'тысяч'),
-        ('миллион', 'миллиона', 'миллионов'),
-        ('миллиард', 'миллиарда', 'миллиардов'),
-    ]
-    result = []
-    for i in range(len(groups) - 1, -1, -1):
-        group = groups[i]
-        if group == 0:
-            continue
-        is_thousands = (i == 1)
-        words = _process_group(group, is_thousands)
-        result.extend(words)
-        if 0 < i < len(scale_names):
-            result.append(_plural_form(group, scale_names[i]))
-    return ' '.join(result)
-
-
-def normalize_for_tts(text):
-    if not text:
-        return text
-    tech_dict = {
-        'wi-fi': 'вай фай', 'wifi': 'вай фай', 'email': 'имейл',
-        'password': 'пароль', 'login': 'логин', 'username': 'юзернейм',
-        'http': 'аш тэ тэ пэ', 'https': 'аш тэ тэ пэ эс',
-        'url': 'ю ар эл', 'ip': 'ай пи', 'api': 'а пи ай',
-        'usb': 'ю эс би', 'ssd': 'эс эс ди', 'hdd': 'аш ди ди',
-        'cpu': 'си пи ю', 'gpu': 'джи пи ю', 'ram': 'рам',
-        'os': 'о эс', 'pc': 'пи си', 'mac': 'мак',
-        'linux': 'линукс', 'windows': 'виндоус',
-        'chrome': 'хром', 'firefox': 'файрфокс',
-        'spotify': 'спотифай', 'telegram': 'телеграм',
-        'whatsapp': 'ватсап', 'viber': 'вайбер',
-        'skype': 'скайп', 'zoom': 'зум', 'discord': 'дискорд',
-        'ollama': 'оллама', 'deepface': 'дипфейс',
-        'vosk': 'воск', 'pyinstaller': 'пи инсталлер',
-        'github': 'гитхаб', 'json': 'джейсон',
-        'groq': 'грок', 'strata': 'страта',
-    }
-    text_lower = text.lower()
-    for eng, rus in tech_dict.items():
-        text_lower = text_lower.replace(eng, rus)
-
-    def replace_email(match):
-        return f"{match.group(1)} собака {match.group(2)} точка {match.group(3)}"
-    text_lower = re.sub(r'([a-z0-9._%+-]+)@([a-z0-9.-]+)\.([a-z]{2,})', replace_email, text_lower)
-
-    def replace_time(match):
-        h = int(match.group(1))
-        m = int(match.group(2))
-        return f"{_number_to_words_ru(h)} {_number_to_words_ru(m)}"
-    text_lower = re.sub(r'(\d{1,2}):(\d{2})', replace_time, text_lower)
-
-    def replace_url(match):
-        return f"{match.group(1)} двойная косая черта {match.group(2)}"
-    text_lower = re.sub(r'(https?://)([a-z0-9.-]+)', replace_url, text_lower)
-
-    def replace_decimal(match):
-        int_part = int(match.group(1))
-        dec_part = match.group(2)
-        int_words = _number_to_words_ru(int_part)
-        digits_map = {'0': 'ноль', '1': 'один', '2': 'два', '3': 'три',
-                      '4': 'четыре', '5': 'пять', '6': 'шесть', '7': 'семь',
-                      '8': 'восемь', '9': 'девять'}
-        dec_words = [digits_map.get(d, d) for d in dec_part]
-        length = len(dec_part)
-        if length == 1:
-            ending = "десятых"
-        elif length == 2:
-            ending = "сотых"
-        else:
-            ending = "долей"
-        return f"{int_words} целых {' '.join(dec_words)} {ending}"
-    text_lower = re.sub(r'(\d+)\.(\d+)', replace_decimal, text_lower)
-
-    def replace_integer(match):
-        return _number_to_words_ru(int(match.group(0)))
-    text_lower = re.sub(r'\b\d+\b', replace_integer, text_lower)
-
-    translit_map = {
-        'a': 'а', 'b': 'б', 'c': 'к', 'd': 'д', 'e': 'е', 'f': 'ф',
-        'g': 'г', 'h': 'х', 'i': 'и', 'j': 'й', 'k': 'к', 'l': 'л',
-        'm': 'м', 'n': 'н', 'o': 'о', 'p': 'п', 'q': 'к', 'r': 'р',
-        's': 'с', 't': 'т', 'u': 'у', 'v': 'в', 'w': 'в', 'x': 'кс',
-        'y': 'и', 'z': 'з',
-    }
-    def transliterate_word(match):
-        word = match.group(0)
-        result = []
-        for char in word.lower():
-            result.append(translit_map.get(char, char))
-        return ''.join(result)
-    text_lower = re.sub(r'[a-zA-Z]+', transliterate_word, text_lower)
-
-    text_lower = text_lower.replace('°c', 'градусов').replace('°', 'градусов')
-    text_lower = text_lower.replace('%', 'процентов').replace('℃', 'градусов')
-    text_lower = text_lower.replace('+', 'плюс').replace('-', 'минус')
-    text_lower = text_lower.replace('=', 'равно')
-    text_lower = text_lower.replace('\\', 'обратная косая черта')
-    text_lower = text_lower.replace('@', 'собака')
-    text_lower = text_lower.replace('#', 'решётка')
-    text_lower = text_lower.replace('$', 'доллар')
-    text_lower = text_lower.replace('&', 'амперсанд')
-    text_lower = text_lower.replace('*', 'звёздочка')
-
-    units = {
-        'м/с': 'метров в секунду',
-        'км/ч': 'километров в час',
-        'мм рт ст': 'миллиметров ртутного столба',
-    }
-    for old, new in units.items():
-        text_lower = text_lower.replace(old, new)
-
-    return text_lower
-
-
-def _split_text_for_tts(text, max_len=900):
-    if len(text) <= max_len:
-        return [text]
-    parts = []
-    current = ""
-    sentences = re.split(r'(?<=[.!?])\s+', text)
-    for sent in sentences:
-        sent = sent.strip()
-        if not sent:
-            continue
-        if len(sent) > max_len:
-            if current:
-                parts.append(current)
-            current = ""
-            sub = ""
-            for word in sent.split():
-                if len(sub) + len(word) + 1 <= max_len:
-                    sub = (sub + " " + word).strip()
-                else:
-                    if sub:
-                        parts.append(sub)
-                    sub = word
-            if sub:
-                parts.append(sub)
-            continue
-        if len(current) + len(sent) + 1 <= max_len:
-            current = (current + " " + sent).strip()
-        else:
-            if current:
-                parts.append(current)
-            current = sent
-    if current:
-        parts.append(current)
-    return parts
-
-
-def _generate_name_variants(name):
-    name_lower = name.lower().strip()
-    variants = {name_lower}
-    spaced = " ".join(name_lower)
-    variants.add(spaced)
-    if len(name_lower) >= 3:
-        for i in range(1, len(name_lower)):
-            variants.add(name_lower[:i] + " " + name_lower[i:])
-    variants.add(" ".join(name_lower))
-    for punct in [",", ".", "!", "?", " "]:
-        variants.add(name_lower + punct)
-        variants.add(punct + " " + name_lower)
-    return variants
-
-
-def _levenshtein_distance(s1, s2):
-    if len(s1) < len(s2):
-        return _levenshtein_distance(s2, s1)
-    if len(s2) == 0:
-        return len(s1)
-    prev_row = range(len(s2) + 1)
-    for i, c1 in enumerate(s1):
-        curr_row = [i + 1]
-        for j, c2 in enumerate(s2):
-            insertions = prev_row[j + 1] + 1
-            deletions = curr_row[j] + 1
-            substitutions = prev_row[j] + (c1 != c2)
-            curr_row.append(min(insertions, deletions, substitutions))
-        prev_row = curr_row
-    return prev_row[-1]
-
-
-def _fuzzy_contains(text, name):
-    text_lower = text.lower().strip()
-    name_lower = name.lower().strip()
-    variants = _generate_name_variants(name_lower)
-    for variant in variants:
-        if variant in text_lower:
-            return True, variant
-    if len(name_lower) <= 6:
-        words = re.split(r'[\s,.!?;:]+', text_lower)
-        words = [w for w in words if w]
-        for word in words:
-            dist = _levenshtein_distance(word, name_lower)
-            max_dist = max(1, len(name_lower) // 3)
-            if dist <= max_dist:
-                return True, word
-        for i in range(len(words) - 1):
-            pair = words[i] + words[i + 1]
-            dist = _levenshtein_distance(pair, name_lower)
-            max_dist = max(1, len(name_lower) // 3)
-            if dist <= max_dist:
-                return True, pair
-    return False, None
-
-
-def get_open_windows_titles():
-    try:
-        windows = gw.getAllWindows()
-        titles = []
-        seen = set()
-        for w in windows:
-            if w.title and w.title.strip() and w.title not in seen:
-                if len(w.title.strip()) > 1:
-                    titles.append(w.title.strip())
-                seen.add(w.title)
-        titles.sort()
-        return titles
-    except Exception:
-        return []
-
 
 # ============================================================
 # МЕНЕДЖЕР ПАМЯТИ
@@ -725,7 +398,32 @@ class ToolManager:
         plugin_tools = [t["schema"] for t in self.plugin_tools]
         return builtin + plugin_tools
 
-    def execute_tool(self, tool_name, arguments):
+    # Инструменты, требующие голосового подтверждения перед выполнением
+    DANGEROUS_TOOLS = {"pc_power", "windows_close", "write_file"}
+
+    def _dangerous_label(self, tool_name, arguments):
+        if tool_name == "pc_power":
+            return f"{arguments.get('action', 'питание')} компьютера"
+        if tool_name == "windows_close":
+            return f"закрыть окно «{arguments.get('query', '')}»"
+        if tool_name == "write_file":
+            return f"записать файл {arguments.get('path', '')} (перезапись существующего возможна)"
+        return tool_name
+
+    def execute_tool(self, tool_name, arguments, _confirmed=False):
+        if tool_name in self.DANGEROUS_TOOLS and not _confirmed:
+            label = self._dangerous_label(tool_name, arguments or {})
+            cmd_mgr = getattr(self._app, "cmd_mgr", None) if self._app else None
+            if cmd_mgr is None:
+                return {"error": f"Инструмент '{tool_name}' требует голосового подтверждения, "
+                                  f"которое сейчас недоступно: {label}"}
+            if cmd_mgr._dangerous_confirmation_enabled():
+                cmd_mgr.request_confirmation(
+                    label,
+                    lambda: self.execute_tool(tool_name, dict(arguments or {}), _confirmed=True))
+                return {"confirmation_required": True, "tool": tool_name, "label": label,
+                        "note": "Операция ждёт голосового подтверждения: скажи "
+                                "«подтверждаю» в течение 25 секунд или «отмена»."}
         try:
             handlers = {
                 "calculator": lambda: self._calculator(arguments.get("expression", "")),
@@ -1105,421 +803,6 @@ class LearningManager:
         return {"total": total, "unique": len(unique_phrases), "frequent": frequent}
 
 
-# ============================================================
-# МЕНЕДЖЕР НАСТРОЕК
-# ============================================================
-class SettingsManager:
-    def __init__(self, settings_file=SETTINGS_FILE):
-        self.settings_file = str(settings_file)
-        self.settings = {
-            "autostart": False, "start_minimized": False, "close_to_tray": True,
-            "theme": "dark",
-            "tts_voice": "kseniya", "tts_engine": "silero", "tts_piper_model": "",
-            "tts_xtts_speaker": "",
-            "assistant_name": ASSISTANT_NAME, "name_variants": "",
-            "llm_enabled": False,
-            "llm_backend": "ollama",
-            "llm_url": "",
-            "llm_api_key": "",
-            "llm_model": "qwen2.5:7b",
-            "llm_confidence": 0.6,
-            "llm_timeout": 30,
-            "llm_auto_fallback": True,
-            "llm_fallback_backend": "opencode,ollama",
-            "llm_fallback_model": "qwen2.5:7b",
-            "llm_fallback_api_key": "",
-            "llm_opencode_path": "",
-            "llm_opencode_timeout": 300,
-            "llm_opencode_auto": False,
-            "ollama_autostart": True,
-            "dialog_mode_enabled": True, "dialog_timeout": 30,
-        }
-        self.load_settings()
-
-    def load_settings(self):
-        if os.path.exists(self.settings_file):
-            try:
-                with open(self.settings_file, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    self.settings.update(loaded)
-            except Exception as e:
-                print(f"Ошибка загрузки настроек: {e}")
-
-    def save_settings(self):
-        try:
-            with open(self.settings_file, "w", encoding="utf-8") as f:
-                json.dump(self.settings, f, ensure_ascii=False, indent=4)
-        except Exception as e:
-            print(f"Ошибка сохранения настроек: {e}")
-
-    def get(self, key, default=None):
-        return self.settings.get(key, default)
-
-    def set(self, key, value):
-        self.settings[key] = value
-        self.save_settings()
-
-    def toggle_autostart(self, enabled):
-        self.set("autostart", enabled)
-        startup_folder = os.path.join(
-            os.getenv("APPDATA"), r"Microsoft\Windows\Start Menu\Programs\Startup")
-        link_path = os.path.join(startup_folder, "VoiceControlHome.lnk")
-        try:
-            if enabled:
-                if getattr(sys, "frozen", False):
-                    target = sys.executable
-                    args = ""
-                else:
-                    target = sys.executable
-                    args = str(BASE_DIR / "main.py")
-                script = (
-                    f'$ws = New-Object -ComObject WScript.Shell; '
-                    f'$s = $ws.CreateShortcut("{link_path}"); '
-                    f'$s.TargetPath = "{target}"; '
-                    f'$s.Arguments = "{args}"; '
-                    f'$s.WorkingDirectory = "{BASE_DIR}"; '
-                    f'$s.Save()')
-                subprocess.run(["powershell", "-Command", script], capture_output=True)
-            else:
-                if os.path.exists(link_path):
-                    os.remove(link_path)
-        except Exception as e:
-            print(f"Ошибка настройки автозапуска: {e}")
-
-
-# ============================================================
-# TTS МЕНЕДЖЕР (Silero)
-# ============================================================
-class TTSManager(threading.Thread):
-    AVAILABLE_VOICES = {
-        "kseniya": "Ксения (женский, чёткий)", "baya": "Бая (женский, тёплый)",
-        "xenia": "Ксения-2 (женский, спокойный)", "aidar": "Айдар (мужской)",
-        "eugene": "Евгений (мужской, низкий)", "random": "🎲 Случайный голос",
-    }
-    SAMPLE_RATE = 48000
-
-    ENGINES = ("silero", "piper", "xtts")
-    XTTS_MODEL = "tts_models/multilingual/multi-dataset/xtts_v2"
-
-    def __init__(self, initial_voice="kseniya", engine="silero", piper_model="",
-                 xtts_speaker=""):
-        super().__init__()
-        self.q = queue.Queue()
-        self.daemon = True
-        self._model = None
-        self._piper_voice = None
-        self._xtts = None
-        self._xtts_speaker_path = None
-        self._current_voice = initial_voice
-        self._engine = engine if engine in self.ENGINES else "silero"
-        self._piper_model = piper_model or ""
-        self._xtts_speaker = xtts_speaker or ""
-        self._started_event = threading.Event()
-        self._finished_event = threading.Event()
-        self.start()
-
-    def _is_loaded(self):
-        return self._model is not None or self._piper_voice is not None or self._xtts is not None
-
-    def set_engine(self, engine, piper_model=None, xtts_speaker=None):
-        """Переключить TTS-движок (silero|piper|xtts). Загрузка — лениво, в потоке озвучки."""
-        if engine not in self.ENGINES:
-            return False
-        if piper_model is not None:
-            self._piper_model = piper_model or ""
-        if xtts_speaker is not None:
-            self._xtts_speaker = xtts_speaker or ""
-        if engine == self._engine and self._is_loaded():
-            return True
-        self._engine = engine
-        self._model = None
-        self._piper_voice = None
-        self._xtts = None
-        self._xtts_speaker_path = None
-        print(f"TTS-движок переключён на {engine} (загрузится при следующей фразе)")
-        return True
-
-    def get_engine(self):
-        return self._engine
-
-    def _resolve_piper_model(self):
-        candidates = []
-        if self._piper_model:
-            raw = str(self._piper_model).strip()
-            p = Path(os.path.expandvars(os.path.expanduser(raw)))
-            if not p.is_absolute():
-                p = BASE_DIR / p
-            candidates.append(p)
-        piper_dir = BASE_DIR / "piper"
-        if piper_dir.is_dir():
-            candidates.extend(sorted(piper_dir.glob("*.onnx")))
-        for p in candidates:
-            if p.is_file():
-                return p
-        return None
-
-    def _load_piper(self):
-        try:
-            try:
-                from piper_tts import PiperVoice
-            except ImportError:
-                from piper import PiperVoice  # имя до версии 2.0
-        except ImportError:
-            print("Piper не найден. Установка: pip install piper-tts")
-            return False
-        model_path = self._resolve_piper_model()
-        if model_path is None:
-            print("Не найден голос Piper (.onnx). Положите голос в папку piper/ рядом с main.py "
-                  "или укажите путь в настройках (tts_piper_model).")
-            return False
-        config_path = Path(str(model_path) + ".json")
-        if not config_path.is_file():
-            alt = model_path.with_suffix(".onnx.json")
-            config_path = alt if alt.is_file() else config_path
-        try:
-            print(f"Загружаю Piper: {model_path.name}...")
-            try:
-                self._piper_voice = PiperVoice.load(
-                    str(model_path),
-                    config_path=str(config_path) if config_path.is_file() else None)
-            except TypeError:
-                self._piper_voice = PiperVoice.load(str(model_path))
-            print(f"Piper загружен (голос: {model_path.stem})")
-            return True
-        except Exception as e:
-            print(f"Ошибка загрузки Piper: {e}")
-            self._piper_voice = None
-            return False
-
-    def _synth_piper_chunk(self, text):
-        """Синтез одного куска Piper в (float32 np.ndarray, sample_rate).
-
-        Поддерживает оба API: новый piper-tts/piper_tts (synthesize(text)
-        возвращает чанки с audio_float_array) и старый (synthesize(text, wav)).
-        """
-        voice = self._piper_voice
-        # Новый API
-        try:
-            result = voice.synthesize(text)
-        except TypeError:
-            result = None
-        if result is not None:
-            parts = []
-            sample_rate = voice.config.sample_rate
-            for chunk in result:
-                arr = getattr(chunk, "audio_float_array", None)
-                if arr is None:
-                    arr = getattr(chunk, "audio", None)
-                if arr is not None:
-                    parts.append(np.asarray(arr, dtype=np.float32).flatten())
-                    sample_rate = getattr(chunk, "sample_rate", sample_rate) or sample_rate
-            if parts:
-                return np.concatenate(parts), sample_rate
-        # Старый API: запись в wav
-        import io
-        import wave as wavemod
-        buf = io.BytesIO()
-        with wavemod.open(buf, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(voice.config.sample_rate)
-            voice.synthesize(text, wf)
-        buf.seek(0)
-        with wavemod.open(buf, "rb") as rf:
-            frames = rf.readframes(rf.getnframes())
-            sample_rate = rf.getframerate()
-        audio_np = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-        return audio_np, sample_rate
-
-    def _resolve_xtts_speaker(self):
-        """Путь к образцу голоса для клонирования XTTS."""
-        candidates = []
-        if self._xtts_speaker:
-            p = Path(os.path.expandvars(os.path.expanduser(str(self._xtts_speaker).strip())))
-            if not p.is_absolute():
-                p = BASE_DIR / p
-            candidates.append(p)
-        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        candidates.append(Path(appdata) / "VoiceControlHome" / "tts_voices" / "default.wav")
-        candidates.append(BASE_DIR / "voice_sample.wav")
-        for p in candidates:
-            if p.is_file():
-                return p
-        return None
-
-    def _load_xtts(self):
-        """Загрузить XTTS-v2 (Coqui). Модель (~2 ГБ) скачивается при первом запуске.
-        GPU (CUDA) сильно ускоряет синтез; на CPU работает, но заметно медленнее."""
-        try:
-            from TTS.api import TTS as CoquiTTS
-        except Exception as e:
-            print(f"Пакет Coqui TTS не найден (pip install coqui-tts): {e}")
-            return False
-        speaker = self._resolve_xtts_speaker()
-        if speaker is None:
-            print("Не найден образец голоса для XTTS (.wav, 3-10 сек чистой речи). "
-                  "Укажите файл в Настройках -> Голос или положите в "
-                  "%APPDATA%/VoiceControlHome/tts_voices/default.wav")
-            return False
-        try:
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            print(f"Загружаю XTTS ({device})... первый запуск качает модель (~2 ГБ)")
-            model = CoquiTTS(self.XTTS_MODEL)
-            try:
-                model = model.to(device)
-            except Exception:
-                pass
-            self._xtts = model
-            self._xtts_speaker_path = str(speaker)
-            self._patch_xtts_audio_loader()
-            print(f"XTTS загружен, образец голоса: {speaker.name}")
-            return True
-        except Exception as e:
-            print(f"Ошибка загрузки XTTS: {e}")
-            self._xtts = None
-            return False
-
-    @staticmethod
-    def _patch_xtts_audio_loader():
-        """Замена загрузки образца в XTTS: torchaudio.load в новых версиях
-        требует FFmpeg shared (torchcodec), которого может не быть.
-        Читаем образец через soundfile + librosa-resample — без FFmpeg."""
-        try:
-            import librosa
-            import soundfile as sf
-            import torch as _torch
-            import TTS.tts.models.xtts as xtts_mod
-
-            def _load_audio(audiopath, sampling_rate):
-                audio, sr = sf.read(str(audiopath), dtype="float32")
-                audio = np.asarray(audio, dtype=np.float32)
-                if audio.ndim > 1:
-                    audio = audio.mean(axis=1)
-                if sr != sampling_rate:
-                    audio = librosa.resample(audio, orig_sr=sr, target_sr=sampling_rate)
-                tensor = _torch.from_numpy(np.asarray(audio, dtype=np.float32)).unsqueeze(0)
-                tensor.clip_(-1, 1)
-                return tensor
-
-            xtts_mod.load_audio = _load_audio
-            return True
-        except Exception as e:
-            print(f"Не удалось подменить загрузку аудио XTTS (работаем через torchaudio): {e}")
-            return False
-
-    def _synth_xtts_chunk(self, text):
-        """Синтез одного куска XTTS с клонированием голоса образца."""
-        wav = self._xtts.tts(text=text, speaker_wav=self._xtts_speaker_path, language="ru")
-        audio_np = np.asarray(wav, dtype=np.float32).flatten()
-        sample_rate = 24000
-        try:
-            sample_rate = int(self._xtts.synthesizer.output_sample_rate)
-        except Exception:
-            pass
-        return audio_np, sample_rate
-
-    def _load_model(self):
-        """Загрузить активный движок с откатом по цепочке xtts -> piper -> silero."""
-        chains = {"xtts": ("xtts", "piper", "silero"),
-                  "piper": ("piper", "silero"),
-                  "silero": ("silero",)}
-        for engine in chains.get(self._engine, ("silero",)):
-            if engine == "xtts":
-                ok = self._load_xtts()
-            elif engine == "piper":
-                ok = self._load_piper()
-            else:
-                ok = self._load_silero()
-            if ok:
-                self._engine = engine
-                return True
-            print(f"TTS-движок {engine} недоступен, пробую следующий...")
-        return False
-
-    def _load_silero(self):
-        if self._model is not None:
-            return True
-        try:
-            import torch
-            print("⏳ Загружаю модель Silero TTS (первый раз 1-2 минуты)...")
-            model, _ = torch.hub.load(
-                repo_or_dir="snakers4/silero-models", model="silero_tts",
-                language="ru", speaker="v3_1_ru", trust_repo=True)
-            self._model = model
-            print(f"✅ Silero TTS загружен. Активный голос: {self._current_voice}")
-            return True
-        except Exception as e:
-            print(f"❌ Ошибка загрузки Silero: {e}")
-            return False
-
-    def set_voice(self, voice_name):
-        if voice_name in self.AVAILABLE_VOICES:
-            self._current_voice = voice_name
-            return True
-        return False
-
-    def get_current_voice(self):
-        return self._current_voice
-
-    def run(self):
-        self._load_model()
-        while True:
-            try:
-                text = self.q.get(timeout=1.0)
-            except queue.Empty:
-                continue
-            if text is None:
-                break
-            if not self._is_loaded():
-                if not self._load_model():
-                    continue
-            try:
-                self._started_event.clear()
-                self._finished_event.clear()
-                voice = self._current_voice
-                if voice == "random":
-                    voices = [v for v in self.AVAILABLE_VOICES if v != "random"]
-                    voice = random.choice(voices)
-                text = normalize_for_tts(text)
-                chunks = _split_text_for_tts(text, max_len=900)
-                self._started_event.set()
-                print(f"🔊 TTS НАЧИНАЕТ ГОВОРИТЬ ({len(chunks)} частей, движок {self._engine})")
-                for chunk in chunks:
-                    if self._engine == "xtts" and self._xtts is not None:
-                        audio_np, sample_rate = self._synth_xtts_chunk(chunk)
-                    elif self._engine == "piper" and self._piper_voice is not None:
-                        audio_np, sample_rate = self._synth_piper_chunk(chunk)
-                    else:
-                        audio_tensor = self._model.apply_tts(
-                            text=chunk, speaker=voice, sample_rate=self.SAMPLE_RATE)
-                        audio_np = audio_tensor.numpy().astype(np.float32)
-                        sample_rate = self.SAMPLE_RATE
-                    sd.play(audio_np, sample_rate, blocking=True)
-                    time.sleep(0.5)
-                time.sleep(1.0)
-                self._finished_event.set()
-                print(f"🔊 TTS ЗАКОНЧИЛА ГОВОРИТЬ")
-            except Exception as e:
-                print(f"❌ TTS ошибка: {e}")
-                self._started_event.set()
-                self._finished_event.set()
-
-    def say(self, text):
-        if text is not None:
-            self._started_event.clear()
-            self._finished_event.clear()
-        self.q.put(text)
-
-    def wait_until_done(self, timeout=180):
-        started = self._started_event.wait(timeout=10.0)
-        if not started:
-            print("⚠️ TTS не начала говорить за 10 секунд, продолжаем")
-            return
-        finished = self._finished_event.wait(timeout=timeout)
-        if not finished:
-            print("⚠️ TTS не закончила говорить вовремя")
-        time.sleep(3.0)
-
 
 # ============================================================
 # ГОЛОСОВОЙ ДВИЖОК (Vosk + VAD)
@@ -1539,14 +822,113 @@ class VoiceEngine(threading.Thread):
         self.vad = None
         self.audio_queue = queue.Queue(maxsize=100)
         self._hangover = 0
+        self._was_speaking = False
+        # Barge-in: во время речи TTS отдельная нить слушает стоп-слово
+        self.barge_in = False
+        self.on_stop_word = None
+        self.on_ready = None
+        self.on_listen_resume = None
+        self.stop_queue = queue.Queue(maxsize=100)
+        self.stop_recognizer = None
+        self._reset_requested = False
+        self._stop_reset_requested = False
+
+    def set_barge_in(self, enabled):
+        self.barge_in = bool(enabled)
+        while True:
+            try:
+                self.stop_queue.get_nowait()
+            except queue.Empty:
+                break
+        # Reset распознавателя делает сама нить-детектор по флагу (потокобезопасно)
+        self._stop_reset_requested = True
+
+    def discard_pending_audio(self):
+        while True:
+            try:
+                self.audio_queue.get_nowait()
+            except queue.Empty:
+                break
+        self._hangover = 0
+        # Reset основного распознавателя отложен до нити _process_loop (флаг ниже):
+        # прямой Reset из чужого потока одновременно с AcceptWaveform может уронить процесс.
+        self._reset_requested = True
+
+    def _apply_main_reset(self):
+        """Сброс основного распознавателя — только из нити _process_loop."""
+        if getattr(self, "_reset_requested", False):
+            self._reset_requested = False
+            if self.vad:
+                try:
+                    self.vad.reset()
+                except Exception:
+                    pass
+            if self.recognizer is not None:
+                try:
+                    self.recognizer.Reset()
+                except Exception:
+                    pass
+
+    def _apply_stop_reset(self):
+        """Сброс детектора стоп-слова — только из его собственной нити."""
+        if getattr(self, "_stop_reset_requested", False):
+            self._stop_reset_requested = False
+            if self.stop_recognizer is not None:
+                try:
+                    self.stop_recognizer.Reset()
+                except Exception:
+                    pass
+
+    def _stop_watch_loop(self):
+        stop_words = {"стоп", "остановись", "хватит", "молчи", "замолчи"}
+        while self.running:
+            try:
+                data = self.stop_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            self._apply_stop_reset()
+            speaking = self.tts_manager is not None and self.tts_manager.is_speaking()
+            if not self.barge_in and not speaking:
+                continue
+            if self.stop_recognizer is None:
+                continue
+            try:
+                if self.stop_recognizer.AcceptWaveform(data.tobytes()):
+                    result = json.loads(self.stop_recognizer.Result())
+                    text = (result.get("text", "") or "").lower().strip(" ,.!?:;-")
+                    tokens = [t for t in text.replace(".", " ").split() if t]
+                    # Короткая фраза со стоп-словом в конце («синтетика, стоп») —
+                    # не реагируем на «стоп» внутри длинной речи ассистента.
+                    if tokens and len(tokens) <= 3 and tokens[-1] in stop_words:
+                        try:
+                            self.stop_recognizer.Reset()
+                        except Exception:
+                            pass
+                        if self.on_stop_word:
+                            try:
+                                self.on_stop_word()
+                            except Exception:
+                                pass
+            except Exception:
+                continue
 
     def run(self):
         try:
             self.model = Model(self.model_path)
             self.recognizer = KaldiRecognizer(self.model, SAMPLE_RATE)
+            try:
+                self.stop_recognizer = KaldiRecognizer(self.model, SAMPLE_RATE)
+            except Exception:
+                self.stop_recognizer = None
             self.vad = VADFilter(threshold=0.45, sample_rate=SAMPLE_RATE)
             self.running = True
             self.log("🎙️ Голосовой движок запущен (с VAD)", "success")
+            threading.Thread(target=self._stop_watch_loop, daemon=True).start()
+            if self.on_ready:
+                try:
+                    self.on_ready()
+                except Exception:
+                    pass
             stream = sd.InputStream(
                 samplerate=SAMPLE_RATE, channels=1, dtype="int16",
                 blocksize=1024,
@@ -1559,12 +941,27 @@ class VoiceEngine(threading.Thread):
     def _audio_callback(self, indata, frames, time_info, status):
         if status:
             print(status)
-        if self.paused:
+        # Анти-эхо: пока ассистент говорит, аудио идёт ТОЛЬКО в детектор
+        # стоп-слова. Основной распознаватель свою же речь не слышит и не
+        # реагирует на неё (имеет смысл только слово «стоп»).
+        speaking = self.tts_manager is not None and self.tts_manager.is_speaking()
+        if speaking:
+            try:
+                self.stop_queue.put_nowait(indata.copy())
+            except queue.Full:
+                pass
+            return
+        if self.paused and not self.barge_in:
             return
         try:
             self.audio_queue.put_nowait(indata.copy())
         except queue.Full:
             pass
+        if self.barge_in:
+            try:
+                self.stop_queue.put_nowait(indata.copy())
+            except queue.Full:
+                pass
 
     def _process_loop(self):
         while self.running:
@@ -1572,6 +969,7 @@ class VoiceEngine(threading.Thread):
                 data = self.audio_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
+            self._apply_main_reset()
             tts_speaking = False
             if self.tts_manager:
                 started = self.tts_manager._started_event.is_set()
@@ -1583,6 +981,18 @@ class VoiceEngine(threading.Thread):
             else:
                 if self.vad.threshold != 0.45:
                     self.vad.set_threshold(0.45)
+            # Конец речи ассистента: хвост его фразы мог попасть в распознаватель —
+            # сбрасываем состояние и остаток очереди, чтобы не было «эха»
+            if self._was_speaking and not tts_speaking:
+                self._was_speaking = False
+                self.discard_pending_audio()
+                if self.on_listen_resume:
+                    try:
+                        self.on_listen_resume()
+                    except Exception:
+                        pass
+                continue
+            self._was_speaking = tts_speaking
             speech = self.vad.process(data[:, 0])
             if speech:
                 self._hangover = 6
@@ -1601,9 +1011,8 @@ class VoiceEngine(threading.Thread):
 
     def resume(self):
         self.paused = False
-        if self.vad:
-            self.vad.reset()
         self._hangover = 0
+        self._reset_requested = True  # сброс VAD/распознавателя выполнит нить движка
 
     def stop(self):
         self.running = False
@@ -1645,6 +1054,23 @@ class ResizableSplitter(ctk.CTkFrame):
         self.left_panel.configure(width=400)
 
 
+def get_open_windows_titles():
+    """Заголовки открытых окон для выпадающих списков форм команд."""
+    try:
+        windows = gw.getAllWindows()
+        titles = []
+        seen = set()
+        for w in windows:
+            if w.title and w.title.strip() and w.title not in seen:
+                if len(w.title.strip()) > 1:
+                    titles.append(w.title.strip())
+                seen.add(w.title)
+        titles.sort()
+        return titles
+    except Exception:
+        return []
+
+
 # ============================================================
 # МЕНЕДЖЕР КОМАНД
 # ============================================================
@@ -1669,6 +1095,8 @@ class CommandManager:
         self._dialog_timeout = int(self.settings_manager.get("dialog_timeout", 30))
         self._security_mode = False
         self._last_spoken_text = ""
+        self._pending_confirmation = None
+        self._speech_interrupted = False
         self.load_commands()
 
     def load_commands(self):
@@ -1747,18 +1175,113 @@ class CommandManager:
                 self.app.engine.resume()
                 self.log("🎙️ Микрофон активен", "info")
 
+    def _announce_challenge(self, phrase):
+        """Произнести фразу challenge вслух и дать сигнал «говори сейчас»."""
+        self.say_and_wait(f"Скажи цифры: {phrase}", wait_seconds=3)
+        if self.app is not None and hasattr(self.app, "_play_listen_beep"):
+            self.app._play_listen_beep(990.0)
+
+    def _barge_in_enabled(self):
+        if self.settings_manager is None:
+            return True
+        return bool(self.settings_manager.get("barge_in_stop", True))
+
+    def _interrupt_speech(self):
+        """Стоп-слово во время речи: немедленно прекратить озвучку."""
+        self._speech_interrupted = True
+        self._pending_confirmation = None
+        if self.tts:
+            self.tts.stop_speaking()
+        self.log("🛑 Речь прервана словом «стоп»", "warning")
+
+    def _dangerous_confirmation_enabled(self):
+        if self.settings_manager is None:
+            return True
+        return bool(self.settings_manager.get("confirm_dangerous", True))
+
+    _CONFIRM_WORDS = {"подтверждаю", "подтвердить", "подтверждение", "да",
+                      "выполняй", "выполнить", "давай", "конечно", "ага"}
+    _CANCEL_WORDS = {"отмена", "отменить", "отмени", "нет", "не надо",
+                     "не выполняй", "стоп", "остановись", "хватит"}
+
+    def request_confirmation(self, label, execute_fn):
+        """Опасная операция — только после голосового «подтверждаю».
+        Возвращает True, если операция выполнена сразу (подтверждение выкл.)."""
+        if not self._dangerous_confirmation_enabled():
+            execute_fn()
+            return True
+        self._pending_confirmation = {
+            "label": label,
+            "execute": execute_fn,
+            "expires": time.monotonic() + 25,
+        }
+        self._start_dialog_mode()
+        self.log(f"⚠️ Опасная операция ожидает подтверждения: {label}", "warning")
+        self.say_and_wait(
+            f"Опасная операция: {label}. Скажи «подтверждаю» для выполнения или «отмена».",
+            wait_seconds=4)
+        return False
+
+    def _handle_pending_confirmation(self, command_text):
+        """Обработать фразу, пока висит подтверждение. True — фраза обработана."""
+        pending = self._pending_confirmation
+        if not pending:
+            return False
+        if time.monotonic() > pending.get("expires", 0):
+            self._pending_confirmation = None
+            self.log("⌛ Время подтверждения истекло, операция отменена", "warning")
+            self.say_and_wait("Время подтверждения истекло. Операция отменена.", wait_seconds=2)
+            return True
+        if command_text in self._CONFIRM_WORDS:
+            self._pending_confirmation = None
+            self.log(f"✅ Подтверждено голосом: {pending['label']}", "success")
+            try:
+                pending["execute"]()
+            except Exception as e:
+                self.log(f"❌ Ошибка выполнения подтверждённой операции: {e}", "error")
+                self.say_and_wait("Не удалось выполнить операцию.", wait_seconds=2)
+            return True
+        # Любая другая фраза (включая «отмена»/«нет») отменяет операцию:
+        # устаревшее подтверждение нельзя выполнить случайным «да» позже.
+        self._pending_confirmation = None
+        self.log(f"🚫 Подтверждение отменено: {pending['label']}", "warning")
+        self.say_and_wait("Операция отменена.", wait_seconds=2)
+        return True
+
     def say_and_wait(self, text, wait_seconds=3):
         if not text:
             return
         self._last_spoken_text = text.lower().strip()[:200]
-        self.pause_listening()
+        self._speech_interrupted = False
+        engine = self.app.engine if self.app else None
+        use_barge = bool(engine is not None and self._barge_in_enabled())
+        if use_barge:
+            # Не глушим распознавание: отдельная нить слушает стоп-слово
+            try:
+                engine.set_barge_in(True)
+            except Exception:
+                use_barge = False
+        if not use_barge:
+            self.pause_listening()
         try:
             if self.tts:
                 self.tts.say(text)
                 self.tts.wait_until_done(timeout=180)
         finally:
-            time.sleep(2.0)
-            self.resume_listening()
+            if use_barge:
+                try:
+                    engine.set_barge_in(False)
+                    engine.discard_pending_audio()
+                except Exception:
+                    pass
+            else:
+                time.sleep(0.4)
+                self.resume_listening()
+            if self._speech_interrupted:
+                self._speech_interrupted = False
+                self.log("🔇 Речь прервана, слушаю дальше", "info")
+            elif use_barge:
+                time.sleep(0.15)
 
     def _start_dialog_mode(self):
         if not self.settings_manager.get("dialog_mode_enabled", True):
@@ -1843,8 +1366,17 @@ class CommandManager:
                 command_text = command_text.replace(name.lower(), "", 1)
             command_text = command_text.strip(" ,.!?:;-")
 
+        # Ожидающее подтверждение опасной операции обрабатываем первым
+        if self._pending_confirmation:
+            if self._handle_pending_confirmation(command_text):
+                return
+
         if command_text in ("стоп", "остановись", "хватит", "молчи", "тихо",
                             "замолчи", "отключись", "всё", "пока"):
+            # Пока ассистент говорит — просто прекратить речь и продолжать слушать
+            if self.tts and self.tts.is_speaking():
+                self._interrupt_speech()
+                return
             self.log("⏸️ Остановка распознавания", "warning")
             self._stop_dialog_mode()
             self.say_and_wait("Хорошо, замолкаю.", wait_seconds=2)
@@ -1876,7 +1408,8 @@ class CommandManager:
                 self.say_and_wait("Подтверди личность.", wait_seconds=2)
                 if self.app and self.app.engine:
                     ok, info = self.voice_bio.verify_with_challenge(
-                        self.app.engine.model, seconds=8)
+                        self.app.engine.model, seconds=8,
+                        announce_callback=self._announce_challenge)
                     if ok:
                         self._disable_security_mode()
                     else:
@@ -1908,11 +1441,12 @@ class CommandManager:
         for cmd in self.commands:
             if not isinstance(cmd, dict):
                 continue
-            triggers = cmd.get("triggers", [])
-            for trigger in triggers:
-                if trigger.lower() in command_text:
-                    self._execute_command(cmd)
-                    return
+            payload = match_command_triggers(cmd, command_text)
+            if payload is not None:
+                matched_cmd = dict(cmd)
+                matched_cmd["_payload"] = payload
+                self._execute_command(matched_cmd)
+                return
 
         if self.settings_manager.get("llm_enabled", False) and self.llm_mgr:
             self.log("🧠 Триггеры не сработали, отправляю в агента...", "info")
@@ -2023,12 +1557,43 @@ class CommandManager:
             cmd["title"] = param
         self._execute_command(cmd)
 
-    def _execute_command(self, cmd):
+    def _execute_command(self, cmd, _confirmed=False):
         if self._security_mode:
             self.log("🛡️ Режим охраны: команда заблокирована", "warning")
             self.say_and_wait("Сначала подтверди личность.", wait_seconds=2)
             return
         action = cmd.get("action", "text")
+        # Явный флаг команды «Требует подтверждения» — один барьер на всё
+        # (включая опасные действия ниже: после подтверждения они не спрашивают второй раз)
+        if cmd.get("require_confirm") and not _confirmed and self._dangerous_confirmation_enabled():
+            self.request_confirmation(
+                f"команду «{cmd.get('name', 'команда')}»",
+                lambda: self._execute_command(cmd, _confirmed=True))
+            return
+        # Опасные действия — только после голосового подтверждения
+        if action == "window_close" and not _confirmed and self._dangerous_confirmation_enabled():
+            title = cmd.get("title", "") or "текущее окно"
+            self.request_confirmation(
+                f"закрыть окно «{title}»",
+                lambda: self._execute_command(cmd, _confirmed=True))
+            return
+        if action == "program" and not _confirmed and self._dangerous_confirmation_enabled():
+            program_path = str(cmd.get("path", "")).lower()
+            power_labels = {
+                "shutdown": "выключить компьютер",
+                "restart": "перезагрузить компьютер",
+                "poweroff": "выключить компьютер",
+                "logoff": "выйти из учётной записи",
+                "halt": "выключить компьютер",
+                "powrprof": "перевести компьютер в сон",
+            }
+            matched_label = next(
+                (label for key, label in power_labels.items() if key in program_path), None)
+            if matched_label:
+                self.request_confirmation(
+                    matched_label,
+                    lambda: self._execute_command(cmd, _confirmed=True))
+                return
         require_face = cmd.get("require_face", False)
         require_voice = cmd.get("require_voice", False)
         if require_face and self.face_manager:
@@ -2043,7 +1608,8 @@ class CommandManager:
             self.log("🔐 Требуется подтверждение голосом...", "warning")
             if self.app and self.app.engine:
                 ok, info = self.voice_bio.verify_with_challenge(
-                    self.app.engine.model, seconds=8)
+                    self.app.engine.model, seconds=8,
+                    announce_callback=self._announce_challenge)
                 if not ok:
                     self.log("❌ Голосовая проверка не пройдена.", "error")
                     self.say_and_wait("Голосовая проверка не пройдена.", wait_seconds=3)
@@ -2148,501 +1714,13 @@ class TrayManager:
         self.running = False
 
 
-# ============================================================
-# МЕНЕДЖЕР НЕЙРОСЕТИ (Универсальный OpenAI-совместимый клиент)
-# ============================================================
-class LLMManager:
-    SYSTEM_PROMPT = (
-        "Ты — Синтетика, голосовой ассистент. Отвечай на русском языке. "
-        "Стиль: по делу, но дружелюбно. Не выдумывай факты — если не знаешь, так и скажи.\n\n"
-        "У тебя есть инструменты. ОБЯЗАТЕЛЬНО используй их, а не отвечай из головы:\n"
-        "- calculator: для любых математических расчётов\n"
-        "- get_datetime: для получения текущей даты/времени\n"
-        "- get_facts: для поиска заметок в памяти\n"
-        "- add_fact: для запоминания новой информации\n"
-        "- delete_fact: для удаления факта из памяти\n"
-        "- get_profile: для получения информации из профиля пользователя\n"
-        "- update_profile: для обновления профиля пользователя\n"
-        "- search_memory: для поиска в памяти (факты и профиль)\n"
-        "- get_weather: для получения погоды в городе\n"
-        "- get_currency_rate: для курса валют к рублю (ЦБ РФ)\n"
-        "- wikipedia_search: для краткой справки из Википедии\n"
-        "- web_search: для поиска в интернете\n"
-        "- list_files: показать список файлов в папке\n"
-        "- read_file: прочитать текстовый файл\n"
-        "- write_file: записать текст в файл\n"
-        "- create_folder: создать папку\n\n"
-        "ПРАВИЛА ВЫЗОВА ИНСТРУМЕНТОВ (строго):\n"
-        "1. Если пользователь просит ПОКАЗАТЬ/СПИСОК/ЧТО В ПАПКЕ/ФАЙЛЫ — "
-        "ОБЯЗАТЕЛЬНО вызови list_files. Не отвечай текстом!\n"
-        "2. КРИТИЧНО: для рабочего стола НЕ передавай параметр path вообще! "
-        "Вызывай list_files() БЕЗ аргументов.\n"
-        "3. Для 'мои документы' / 'загрузки' — "
-        "используй %USERPROFILE%/Documents, %USERPROFILE%/Downloads.\n"
-        "4. Если пользователь просит СОЗДАТЬ ПАПКУ — вызови create_folder.\n"
-        "5. Если просит ПРОЧИТАТЬ ФАЙЛ — вызови read_file.\n"
-        "6. Если просит ЗАПИСАТЬ/СОХРАНИТЬ В ФАЙЛ — вызови write_file.\n\n"
-        "Если пользователь спрашивает про погоду, курс валют, или что-то конкретное — "
-        "используй соответствующий инструмент. "
-        "Если вопрос общий — можешь ответить из своих знаний "
-        "или использовать wikipedia_search для точности. "
-        "Если не знаешь ответа — честно скажи 'не знаю'. "
-    )
-
-    BACKENDS = {
-        "ollama": {
-            "name": "🦙 Ollama",
-            "url": "http://localhost:11434/v1",
-            "api_key": "",
-            "default_model": "qwen2.5:7b",
-            "local": True,
-        },
-        "strata": {
-            "name": "⚡ Strata",
-            "url": "http://localhost:8003/v1",
-            "api_key": "",
-            "default_model": "qwen3.8-flash-next",
-            "local": True,
-        },
-        "lm_studio": {
-            "name": "🎨 LM Studio",
-            "url": "http://localhost:1234/v1",
-            "api_key": "",
-            "default_model": "local-model",
-            "local": True,
-        },
-        "groq": {
-            "name": "⚡ Groq (облако)",
-            "url": "https://api.groq.com/openai/v1",
-            "api_key": "",
-            "default_model": "openai/gpt-oss-20b",
-            "local": False,
-        },
-        "gemini": {
-            "name": "💎 Google Gemini (облако)",
-            "url": "https://generativelanguage.googleapis.com/v1beta/openai",
-            "api_key": "",
-            "default_model": "gemini-2.0-flash",
-            "local": False,
-        },
-        "opencode": {
-            "name": "🤖 OpenCode (агент Muse)",
-            "url": "",
-            "api_key": "",
-            "default_model": "",
-            "local": True,
-        },
-        "custom": {
-            "name": "🔧 Другой (OpenAI-совместимый)",
-            "url": "",
-            "api_key": "",
-            "default_model": "",
-            "local": False,
-        },
-    }
-
-    def __init__(self, backend="ollama", url=None, api_key="", model=None,
-                 timeout=30, log_callback=None, auto_fallback=True,
-                 fallback_backend="ollama", fallback_model="",
-                 fallback_api_key="", opencode_path="",
-                 opencode_timeout=300, opencode_auto=False):
-        self.backend = backend
-        cfg = self.BACKENDS.get(backend, self.BACKENDS["ollama"])
-        self.base_url = url or cfg["url"]
-        self.api_key = api_key or cfg["api_key"]
-        self.model = model or cfg["default_model"]
-        self.timeout = timeout
-        self.log = log_callback or (lambda m, l="info": print(m))
-        self._warmup_done = False
-        self._local_process = None
-        self._local_started_by_ada = False
-        # Авто-фолбэк: основной движок недоступен (нет интернета и т.п.) —
-        # автоматически пробуем запасной (по умолчанию локальная Ollama/Qwen).
-        self.auto_fallback = bool(auto_fallback)
-        self.fallback_backend = fallback_backend or "ollama"
-        self.fallback_model = fallback_model or ""
-        self.fallback_api_key = fallback_api_key or ""
-        self._active_backend = None
-        self.opencode_path = opencode_path or ""
-        try:
-            self.opencode_timeout = max(30, int(opencode_timeout or 300))
-        except (TypeError, ValueError):
-            self.opencode_timeout = 300
-        self.opencode_auto = bool(opencode_auto)
-        self._opencode_exe = None
-        self._opencode_session_id = None
-
-    def _get_headers(self, api_key=None):
-        headers = {"Content-Type": "application/json"}
-        key = self.api_key if api_key is None else api_key
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-        return headers
-
-    def _primary_endpoint(self):
-        cfg = self.BACKENDS.get(self.backend, self.BACKENDS["ollama"])
-        return {"backend": self.backend, "base_url": self.base_url,
-                "api_key": self.api_key, "model": self.model,
-                "local": bool(cfg.get("local")), "fallback": False}
-
-    def _fallback_endpoint(self):
-        endpoints = self._fallback_endpoints()
-        return endpoints[0] if endpoints else None
-
-    def _fallback_endpoints(self):
-        """Запасные движки: llm_fallback_backend может быть списком через запятую,
-        например 'opencode,ollama' (Groq → агент OpenCode → локальная Ollama/Qwen)."""
-        if not self.auto_fallback:
-            return []
-        names = [n.strip() for n in str(self.fallback_backend or "").split(",") if n.strip()]
-        endpoints = []
-        for name in names:
-            if name == self.backend or name in [e["backend"] for e in endpoints]:
-                continue
-            cfg = self.BACKENDS.get(name)
-            if not cfg:
-                continue
-            endpoints.append({"backend": name, "base_url": cfg["url"],
-                              "api_key": self.fallback_api_key,
-                              "model": self.fallback_model or cfg["default_model"],
-                              "local": bool(cfg.get("local")), "fallback": True})
-        return endpoints
-
-    def _candidate_endpoints(self):
-        return [self._primary_endpoint()] + self._fallback_endpoints()
-
-    def find_opencode_exe(self):
-        """Найти CLI OpenCode: настройка → PATH → карантин десктопной установки.
-        Бинарник в программу не встраивается и инсталлятор не раздувает."""
-        if self._opencode_exe and os.path.isfile(self._opencode_exe):
-            return self._opencode_exe
-        import shutil as _shutil
-        candidates = []
-        if self.opencode_path:
-            candidates.append(os.path.expandvars(os.path.expanduser(str(self.opencode_path))))
-        for name in ("opencode", "opencode-cli"):
-            found = _shutil.which(name)
-            if found:
-                candidates.append(found)
-        appdata = os.environ.get("APPDATA", "")
-        if appdata:
-            cli_root = Path(appdata) / "rune-opencode.stable" / "cli"
-            if cli_root.is_dir():
-                candidates.extend(sorted(
-                    (str(p) for p in cli_root.glob("*/opencode-cli.exe")),
-                    key=lambda p: Path(p).stat().st_mtime, reverse=True))
-        home = Path.home()
-        candidates += [str(home / ".opencode" / "bin" / "opencode.exe"),
-                       str(home / ".local" / "bin" / "opencode.exe")]
-        for candidate in candidates:
-            if candidate and os.path.isfile(candidate):
-                self._opencode_exe = candidate
-                return candidate
-        return None
-
-    def _agent_query_opencode(self, phrase, tools_schema=None, tool_executor=None):
-        """Запрос к агенту OpenCode через CLI (`opencode run --format json`).
-        Агент сам пользуется своими инструментами (файлы, команды, картинки)
-        в папке проекта; ответом возвращается его финальный текст."""
-        exe = self.find_opencode_exe()
-        if not exe:
-            self.log("⚠️ OpenCode CLI не найден (нужна установленная десктопная версия OpenCode)", "warning")
-            return None
-        prompt = (
-            "Ты — мозг голосового ассистента VoiceControl Home, работаешь в папке проекта.\n"
-            f"Запрос пользователя: {phrase}\n"
-            "Если запрос требует действия (открыть или прочитать файл, создать изображение, "
-            "выполнить задачу в проекте) — выполни его своими инструментами здесь и кратко "
-            "отчитайся по-русски, включая путь к результату. Если это обычный вопрос или "
-            "разговор — просто ответь кратко по-русски. Не выдумывай результаты: если не "
-            "получилось выполнить — честно скажи, что именно не удалось."
-        )
-        attempts = []
-        if self._opencode_session_id:
-            attempts.append(self._opencode_session_id)
-        attempts.append(None)
-        for session_id in attempts:
-            argv = [exe, "run", "--format", "json"]
-            if session_id:
-                argv += ["--session", session_id]
-            if self.opencode_auto:
-                argv.append("--auto")
-            argv.append(prompt)
-            try:
-                proc = subprocess.run(
-                    argv, cwd=str(BASE_DIR), capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=self.opencode_timeout)
-            except subprocess.TimeoutExpired:
-                self.log(f"⚠️ OpenCode не ответил за {self.opencode_timeout} секунд", "warning")
-                return None
-            except Exception as e:
-                self.log(f"❌ Ошибка запуска OpenCode: {e}", "error")
-                return None
-            texts = []
-            error_message = None
-            for line in (proc.stdout or "").splitlines():
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    event = json.loads(line)
-                except Exception:
-                    continue
-                if event.get("sessionID"):
-                    self._opencode_session_id = event["sessionID"]
-                if event.get("type") == "error":
-                    err = event.get("error") or {}
-                    error_message = err.get("message") or str(err)
-                elif event.get("type") == "text":
-                    part_text = (event.get("part") or {}).get("text", "")
-                    if part_text:
-                        texts.append(part_text.strip())
-            answer = "\n".join(texts).strip()
-            if proc.returncode == 0 and answer:
-                return {"type": "text_response", "text": answer[:2000]}
-            if error_message:
-                self.log(f"⚠️ OpenCode: {str(error_message)[:200]}", "warning")
-            if session_id:
-                self._opencode_session_id = None
-                continue  # повтор без сессии
-            self.log(f"⚠️ OpenCode вернул пустой ответ (код {proc.returncode})", "warning")
-            return None
-        return None
-
-    def _probe(self, endpoint, timeout=3, log_errors=True):
-        if endpoint.get("backend") == "opencode":
-            return self.find_opencode_exe() is not None
-        try:
-            r = requests.get(f"{endpoint['base_url']}/models", timeout=timeout,
-                             headers=self._get_headers(endpoint.get("api_key", "")))
-            if r.status_code == 200:
-                return True
-            if log_errors:
-                self.log(f"⚠️ {endpoint['backend']} вернул {r.status_code}: {r.text[:160]}", "warning")
-            return False
-        except Exception as e:
-            if log_errors:
-                self.log(f"❌ Проверка {endpoint['backend']}: {e}", "error")
-            return False
-
-    def is_available(self):
-        """Доступен ли ОСНОВНОЙ движок (проверка кнопки в настройках и т.п.)."""
-        return self._probe(self._primary_endpoint(), log_errors=True)
-
-    def is_any_available(self):
-        """Доступен ли хоть один движок: основной или фолбэк."""
-        for endpoint in self._candidate_endpoints():
-            if self._probe(endpoint, log_errors=False):
-                return True
-        return False
-
-    def list_models(self):
-        try:
-            r = requests.get(f"{self.base_url}/models", timeout=5,
-                             headers=self._get_headers())
-            if r.status_code == 200:
-                data = r.json()
-                ids = [m.get("id", "") for m in data.get("data", []) if m.get("id")]
-                priority = ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss",
-                            "llama-3.3-70b-versatile", "mixtral", "qwen")
-                def rank(name):
-                    for i, p in enumerate(priority):
-                        if p in name:
-                            return i
-                    return 99
-                ids.sort(key=rank)
-                return ids
-        except Exception:
-            pass
-        return []
-
-    def warmup(self, endpoint=None):
-        endpoint = endpoint or self._primary_endpoint()
-        if endpoint.get("backend") == "opencode" or not endpoint.get("local"):
-            self._warmup_done = True
-            return
-        if endpoint["backend"] == self.backend and self._warmup_done:
-            return
-        try:
-            requests.post(
-                f"{endpoint['base_url']}/chat/completions",
-                json={"model": endpoint["model"],
-                      "messages": [{"role": "user", "content": "ok"}],
-                      "max_tokens": 5},
-                headers=self._get_headers(endpoint.get("api_key", "")), timeout=60)
-            if endpoint["backend"] == self.backend:
-                self._warmup_done = True
-            self.log(f"🧠 Модель LLM прогрета ({endpoint['backend']}/{endpoint['model']})", "info")
-        except Exception as e:
-            self.log(f"⚠️ Прогрев LLM не удался: {e}", "warning")
-
-    def find_local_executable(self, exe_name):
-        import shutil
-        path = shutil.which(exe_name)
-        if path:
-            return path
-        candidates = [
-            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs",
-                         exe_name.capitalize(), f"{exe_name}.exe"),
-            os.path.join(os.environ.get("PROGRAMFILES", ""),
-                         exe_name.capitalize(), f"{exe_name}.exe"),
-        ]
-        for c in candidates:
-            if os.path.isfile(c):
-                return c
-        return None
-
-    def start_local_backend(self, endpoint=None):
-        endpoint = endpoint or self._primary_endpoint()
-        if endpoint.get("backend") == "opencode":
-            return self.find_opencode_exe() is not None
-        cfg = self.BACKENDS.get(endpoint["backend"], {})
-        if not cfg.get("local"):
-            return True
-        if self._probe(endpoint, log_errors=False):
-            self.log(f"✅ {cfg['name']} уже запущен", "info")
-            return True
-        exe = self.find_local_executable(endpoint["backend"])
-        if not exe:
-            self.log(f"⚠️ {cfg['name']} не установлен", "warning")
-            return False
-        self.log(f"🚀 Запускаю {cfg['name']}...", "info")
-        try:
-            self._local_process = subprocess.Popen(
-                [exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW)
-            self._local_started_by_ada = True
-            self.log(f"✅ {cfg['name']} запущен (PID: {self._local_process.pid})", "info")
-            for _ in range(20):
-                time.sleep(0.5)
-                if self._probe(endpoint, log_errors=False):
-                    return True
-            self.log(f"⚠️ {cfg['name']} не ответил за 10 секунд", "warning")
-            return False
-        except Exception as e:
-            self.log(f"❌ Ошибка запуска {cfg['name']}: {e}", "error")
-            return False
-
-    def stop_local_backend(self):
-        if not getattr(self, "_local_started_by_ada", False):
-            return
-        if getattr(self, "_local_process", None) is None:
-            return
-        self.log("🛑 Останавливаю локальный бэкенд...", "info")
-        try:
-            self._local_process.terminate()
-            self._local_process.wait(timeout=5)
-            self.log("✅ Локальный бэкенд остановлен", "info")
-        except Exception:
-            try:
-                self._local_process.kill()
-            except Exception:
-                pass
-        self._local_started_by_ada = False
-        self._local_process = None
-
-    def agent_query(self, phrase, tools_schema=None, tool_executor=None):
-        """Запрос к LLM с авто-фолбэком: пробуем движки по порядку
-        (основной → запасной), локальный при необходимости автозапускается."""
-        last_backend = None
-        for endpoint in self._candidate_endpoints():
-            backend_name = endpoint["backend"]
-            if not self._probe(endpoint, log_errors=False):
-                if endpoint.get("local") and backend_name != "opencode":
-                    self.log(f"ℹ️ {backend_name} не отвечает, пробую запустить локально...", "info")
-                    if not self.start_local_backend(endpoint):
-                        continue
-                else:
-                    suffix = " (пробую запасной движок)" if endpoint.get("fallback") is False else ""
-                    self.log(f"⚠️ {backend_name} недоступен{suffix}", "warning")
-                    continue
-            result = self._agent_query_via(endpoint, phrase, tools_schema, tool_executor)
-            if result is not None:
-                if self._active_backend is not None and self._active_backend != backend_name:
-                    self.log(f"🔀 Переключено на движок {backend_name} ({endpoint['model']})", "success")
-                self._active_backend = backend_name
-                return result
-            last_backend = backend_name
-            self.log(f"⚠️ {backend_name} не дал ответ, пробую следующий движок...", "warning")
-        if last_backend:
-            self.log("❌ Все движки LLM недоступны", "error")
-        return None
-
-    def _agent_query_via(self, endpoint, phrase, tools_schema=None, tool_executor=None):
-        if endpoint.get("backend") == "opencode":
-            return self._agent_query_opencode(phrase, tools_schema, tool_executor)
-        if tools_schema is None:
-            tools_schema = []
-        try:
-            payload = {
-                "model": endpoint["model"],
-                "messages": [
-                    {"role": "system", "content": self.SYSTEM_PROMPT},
-                    {"role": "user", "content": phrase}
-                ],
-                "stream": False,
-                "temperature": 0.3,
-                "max_tokens": 500,
-            }
-            if tools_schema:
-                payload["tools"] = tools_schema
-
-            response = requests.post(
-                f"{endpoint['base_url']}/chat/completions",
-                json=payload,
-                headers=self._get_headers(endpoint.get("api_key", "")),
-                timeout=self.timeout)
-            if response.status_code != 200:
-                self.log(f"⚠️ LLM вернул {response.status_code}: {response.text[:200]}", "warning")
-                return None
-            data = response.json()
-            message = data.get("choices", [{}])[0].get("message", {})
-
-            if message.get("tool_calls"):
-                tool_calls = message["tool_calls"]
-                tool_results = []
-                for tc in tool_calls:
-                    func_name = tc.get("function", {}).get("name", "")
-                    try:
-                        arguments = json.loads(tc.get("function", {}).get("arguments", "{}"))
-                    except json.JSONDecodeError:
-                        arguments = {}
-                    self.log(f"🔧 Вызов инструмента: {func_name}({arguments})", "info")
-                    result = tool_executor(func_name, arguments) if tool_executor else {"error": "нет исполнителя"}
-                    tool_results.append({"tool": func_name, "arguments": arguments,
-                                          "result": result, "tool_call_id": tc.get("id", "")})
-                msgs = [
-                    {"role": "system", "content": self.SYSTEM_PROMPT},
-                    {"role": "user", "content": phrase},
-                    {"role": "assistant", "content": None, "tool_calls": tool_calls},
-                ]
-                for tr in tool_results:
-                    msgs.append({"role": "tool", "tool_call_id": tr["tool_call_id"],
-                                 "content": json.dumps(tr["result"], ensure_ascii=False)})
-                final = requests.post(
-                    f"{endpoint['base_url']}/chat/completions",
-                    json={"model": endpoint["model"], "messages": msgs, "stream": False,
-                          "temperature": 0.3, "max_tokens": 500},
-                    headers=self._get_headers(endpoint.get("api_key", "")),
-                    timeout=self.timeout)
-                if final.status_code == 200:
-                    ft = final.json().get("choices", [{}])[0].get("message", {}).get("content", "")
-                    return {"type": "tool_calls", "tool_results": tool_results, "final_response": ft}
-                self.log(f"⚠️ Ошибка финального ответа: {final.status_code}", "warning")
-                return None
-            return {"type": "text_response", "text": message.get("content", "")}
-        except requests.exceptions.Timeout:
-            self.log("⚠️ Таймаут LLM", "warning")
-            return None
-        except Exception as e:
-            self.log(f"❌ Ошибка LLM: {e}", "error")
-            return None
         # ============================================================
 # ГЛАВНОЕ ПРИЛОЖЕНИЕ
 # ============================================================
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
+        self._log_queue = queue.SimpleQueue()
 
         # Скрываем консоль только в собранной версии
         if getattr(sys, "frozen", False):
@@ -2718,6 +1796,8 @@ class App(ctk.CTk):
         if self.settings_manager.get("ollama_autostart", True):
             threading.Thread(target=self._autostart_llm, daemon=True).start()
         self.after(1000, self._greet)
+        if self.settings_manager.get("autostart_listening", True):
+            self.after(3000, self.start_listening)
 
     def _autostart_llm(self):
         """Автозапуск локального бэкенда (только для ollama/strata/lm_studio),
@@ -2838,6 +1918,7 @@ class App(ctk.CTk):
                      font=("Arial", 14, "bold")).pack(pady=(15, 10))
         self.log_box = ctk.CTkTextbox(right_panel, font=("Consolas", 11))
         self.log_box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.after(200, self._drain_log_queue)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # Группы дерева команд: явное поле group у команды или по типу действия
@@ -2914,7 +1995,7 @@ class App(ctk.CTk):
             tree.insert("", "end", iid=group_id,
                         text=f"{group} ({len(items)})", open=True)
             for idx, cmd in items:
-                triggers = ", ".join(cmd.get("triggers", []))
+                triggers = describe_command_triggers(cmd)
                 name = cmd.get("name", f"Команда {idx + 1}")
                 label = f"{idx + 1}. {name}"
                 if triggers:
@@ -2962,7 +2043,7 @@ class App(ctk.CTk):
     def _open_edit_command(self, index, cmd):
         win = ctk.CTkToplevel(self)
         win.title(f"✏️ Редактировать команду #{index + 1}")
-        win.geometry("600x550")
+        win.geometry("600x760+20+10")
         win.transient(self)
         ctk.CTkLabel(win, text="✏️ Редактировать команду",
                      font=("Arial", 16, "bold")).pack(pady=(20, 5))
@@ -2975,6 +2056,16 @@ class App(ctk.CTk):
         form["name_var"].set(cmd.get("name", ""))
         if "group_var" in form:
             form["group_var"].set(str(cmd.get("group", "") or ""))
+        if "primary_var" in form:
+            form["primary_var"].set(", ".join(str(w) for w in (cmd.get("primary") or [])))
+        if "secondary_var" in form:
+            form["secondary_var"].set(", ".join(str(w) for w in (cmd.get("secondary") or [])))
+        if "confirm_var" in form:
+            form["confirm_var"].set(bool(cmd.get("require_confirm", False)))
+        if "face_var" in form:
+            form["face_var"].set(bool(cmd.get("require_face", False)))
+        if "voice_var" in form:
+            form["voice_var"].set(bool(cmd.get("require_voice", False)))
         action = cmd.get("action", "text")
         if action == "text":
             form["param_var"].set(cmd.get("text", ""))
@@ -2985,11 +2076,11 @@ class App(ctk.CTk):
         elif action in ("window_close", "window_focus"):
             form["window_var"].set(cmd.get("title", ""))
         btn_frame = ctk.CTkFrame(win, fg_color="transparent")
-        btn_frame.pack(pady=20)
+        self._pack_bottom_buttons(btn_frame, form["container"])
         def save():
             new_cmd = form["save_cmd"]()
-            if not new_cmd.get("name") or not new_cmd.get("triggers"):
-                self.log("⚠️ Заполни название и триггеры", "warning")
+            if not new_cmd.get("name") or not (new_cmd.get("triggers") or new_cmd.get("primary") or new_cmd.get("secondary")):
+                self.log("⚠️ Заполни название и слова триггера (первичные и/или вторичные)", "warning")
                 return
             self.cmd_mgr.update_command(index, new_cmd)
             self._refresh_cmd_list()
@@ -3003,10 +2094,41 @@ class App(ctk.CTk):
     def log(self, msg, level="info"):
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] {msg}\n"
-        if hasattr(self, "log_box"):
-            self.log_box.insert("end", line)
-            self.log_box.see("end")
         print(line.strip())
+        # Tk-виджеты трогаем только из главного потока: строки из фоновых
+        # нитей складываем в очередь, её дренирует _drain_log_queue по таймеру.
+        if threading.current_thread() is not threading.main_thread():
+            try:
+                self._log_queue.put(line)
+            except Exception:
+                pass
+            return
+        if hasattr(self, "log_box"):
+            try:
+                self.log_box.insert("end", line)
+                self.log_box.see("end")
+            except Exception:
+                pass
+
+    def _drain_log_queue(self):
+        try:
+            while True:
+                try:
+                    line = self._log_queue.get_nowait()
+                except Exception:
+                    break
+                if hasattr(self, "log_box"):
+                    try:
+                        self.log_box.insert("end", line)
+                        self.log_box.see("end")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            self.after(200, self._drain_log_queue)
+        except Exception:
+            pass
 
     def _greet(self):
         assistant_name = self.settings_manager.get("assistant_name", ASSISTANT_NAME)
@@ -3036,6 +2158,19 @@ class App(ctk.CTk):
             if plugin_count > 0:
                 self.log(f"🧩 Загружено плагинов: {plugin_count}", "info")
 
+    def _play_listen_beep(self, freq=880.0, duration=0.12):
+        """Короткий звуковой сигнал «слушаю» — чтобы не смотреть в лог, когда можно говорить."""
+        try:
+            if not self.settings_manager.get("listen_beep", True):
+                return
+            rate = 22050
+            t = np.arange(int(rate * duration)) / rate
+            envelope = np.exp(-t * 18)
+            tone = (np.sin(2 * np.pi * freq * t) * 0.25 * envelope).astype(np.float32)
+            sd.play(tone, rate, blocking=True)
+        except Exception:
+            pass
+
     def start_listening(self):
         if self.engine and self.engine.is_alive():
             return
@@ -3045,6 +2180,9 @@ class App(ctk.CTk):
             log_callback=self.log,
             tts_manager=self.tts
         )
+        self.engine.on_stop_word = self.cmd_mgr._interrupt_speech
+        self.engine.on_ready = self._play_listen_beep
+        self.engine.on_listen_resume = self._play_listen_beep
         self.engine.start()
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
@@ -3062,28 +2200,65 @@ class App(ctk.CTk):
             self.status_label.configure(text="⏹ Остановлено", text_color=UI_MUTED)
         self.log("⏸️ Распознавание остановлено", "warning")
 
-    def _build_smart_command_form(self, win, default_phrase="", default_action="text"):
+    @staticmethod
+    def _pack_bottom_buttons(btn_frame, container):
+        """Кнопки внизу окна гарантированно видны: контейнер перепаковать после них
+        (pack(before=) с CTkScrollableFrame не работает)."""
+        container.pack_forget()
+        btn_frame.pack(side="bottom", pady=(10, 15))
+        container.pack(fill="both", expand=True, padx=5, pady=5)
+
+    def _build_smart_command_form(self, container, default_phrase="", default_action="text"):
+        try:
+            _h = min(620, max(540, container.winfo_screenheight() - 90))
+            container.geometry(f"600x{_h}+20+10")
+        except Exception:
+            pass
+        container = ctk.CTkScrollableFrame(container, fg_color="transparent")
+        container.pack(fill="both", expand=True, padx=5, pady=5)
         name_var = ctk.StringVar(value=default_phrase.capitalize() if default_phrase else "")
-        ctk.CTkLabel(win, text="Название:", font=("Arial", 11)).pack(anchor="w", padx=30)
-        ctk.CTkEntry(win, textvariable=name_var, width=400).pack(pady=5)
+        ctk.CTkLabel(container, text="Название:", font=("Arial", 11)).pack(anchor="w", padx=30)
+        ctk.CTkEntry(container, textvariable=name_var, width=400).pack(pady=5)
+        # Отдельного поля «Триггеры» в форме больше нет: триггер задаётся
+        # первичными/вторичными словами ниже. Переменная сохранена скрытой —
+        # в неё при создании из обучения/редактировании попадают исходные фразы.
         triggers_var = ctk.StringVar(value=default_phrase)
-        ctk.CTkLabel(win, text="Триггеры (через запятую):",
-                     font=("Arial", 11)).pack(anchor="w", padx=30)
-        ctk.CTkEntry(win, textvariable=triggers_var, width=400).pack(pady=5)
         group_var = ctk.StringVar()
-        ctk.CTkLabel(win, text="Группа в дереве (необязательно):",
+        ctk.CTkLabel(container, text="Группа в дереве (необязательно):",
                      font=("Arial", 11)).pack(anchor="w", padx=30)
-        ctk.CTkEntry(win, textvariable=group_var, width=400,
+        ctk.CTkEntry(container, textvariable=group_var, width=400,
                      placeholder_text="Пусто — группа по типу действия").pack(pady=5)
+        primary_var = ctk.StringVar()
+        ctk.CTkLabel(container, text="Первичные слова триггера (через запятую):",
+                     font=("Arial", 11)).pack(anchor="w", padx=30)
+        ctk.CTkEntry(container, textvariable=primary_var, width=400,
+                     placeholder_text="Например: выключи, выруби").pack(pady=5)
+        secondary_var = ctk.StringVar()
+        ctk.CTkLabel(container, text="Вторичные слова триггера (через запятую):",
+                     font=("Arial", 11)).pack(anchor="w", padx=30)
+        ctk.CTkEntry(container, textvariable=secondary_var, width=400,
+                     placeholder_text="Например: комп, компьютер").pack(pady=5)
+        # Правила исполнения команды (биометрия записывается в настройках)
+        confirm_var = ctk.BooleanVar(value=False)
+        face_var = ctk.BooleanVar(value=False)
+        voice_var = ctk.BooleanVar(value=False)
+        ctk.CTkLabel(container, text="Правила исполнения:",
+                     font=("Arial", 11)).pack(anchor="w", padx=30, pady=(5, 2))
+        ctk.CTkCheckBox(container, text="Требует подтверждения",
+                        variable=confirm_var).pack(anchor="w", padx=30, pady=2)
+        ctk.CTkCheckBox(container, text="Требует визуальной авторизации (лицо)",
+                        variable=face_var).pack(anchor="w", padx=30, pady=2)
+        ctk.CTkCheckBox(container, text="Требует голосовой авторизации (биометрия голоса)",
+                        variable=voice_var).pack(anchor="w", padx=30, pady=2)
         action_var = ctk.StringVar(value=default_action)
-        ctk.CTkLabel(win, text="Действие:", font=("Arial", 11)).pack(anchor="w", padx=30)
+        ctk.CTkLabel(container, text="Действие:", font=("Arial", 11)).pack(anchor="w", padx=30)
         action_combo = ctk.CTkComboBox(
-            win, variable=action_var,
+            container, variable=action_var,
             values=["text", "hotkey", "program", "window_close", "window_focus"], width=400)
         action_combo.pack(pady=5)
         param_var = ctk.StringVar()
-        ctk.CTkLabel(win, text="Параметр:", font=("Arial", 11)).pack(anchor="w", padx=30)
-        param_frame = ctk.CTkFrame(win, fg_color="transparent")
+        ctk.CTkLabel(container, text="Параметр:", font=("Arial", 11)).pack(anchor="w", padx=30)
+        param_frame = ctk.CTkFrame(container, fg_color="transparent")
         param_frame.pack(fill="x", padx=30, pady=5)
         param_entry = ctk.CTkEntry(
             param_frame, textvariable=param_var, width=300,
@@ -3092,15 +2267,15 @@ class App(ctk.CTk):
         browse_btn = ctk.CTkButton(param_frame, text="📁 Обзор", width=90, fg_color="#6B4E9E")
         browse_btn.pack(side="left")
         hint_label = ctk.CTkLabel(
-            win, text="💡 Выбери действие — подсказка изменится",
+            container, text="💡 Выбери действие — подсказка изменится",
             font=("Arial", 10), text_color=UI_MUTED)
         hint_label.pack(anchor="w", padx=30, pady=(0, 10))
         window_titles = get_open_windows_titles()
         window_var = ctk.StringVar()
-        ctk.CTkLabel(win, text="Или выбери окно:",
+        ctk.CTkLabel(container, text="Или выбери окно:",
                      font=("Arial", 11)).pack(anchor="w", padx=30)
         window_combo = ctk.CTkComboBox(
-            win, variable=window_var, values=window_titles, width=400)
+            container, variable=window_var, values=window_titles, width=400)
         window_combo.pack(pady=5)
         def update_hint(event=None):
             action = action_var.get()
@@ -3138,6 +2313,18 @@ class App(ctk.CTk):
                    "action": action_var.get()}
             if group_var.get().strip():
                 cmd["group"] = group_var.get().strip()
+            primary_words = [w.strip() for w in primary_var.get().split(",") if w.strip()]
+            secondary_words = [w.strip() for w in secondary_var.get().split(",") if w.strip()]
+            if primary_words:
+                cmd["primary"] = primary_words
+            if secondary_words:
+                cmd["secondary"] = secondary_words
+            if confirm_var.get():
+                cmd["require_confirm"] = True
+            if face_var.get():
+                cmd["require_face"] = True
+            if voice_var.get():
+                cmd["require_voice"] = True
             action = action_var.get()
             if action == "text":
                 cmd["text"] = param_var.get()
@@ -3151,7 +2338,9 @@ class App(ctk.CTk):
             return cmd
         return {"name_var": name_var, "triggers_var": triggers_var, "action_var": action_var,
                 "param_var": param_var, "window_var": window_var, "group_var": group_var,
-                "save_cmd": save_cmd}
+                "primary_var": primary_var, "secondary_var": secondary_var,
+                "confirm_var": confirm_var, "face_var": face_var, "voice_var": voice_var,
+                "container": container, "save_cmd": save_cmd}
 
     def open_learning(self):
         win = ctk.CTkToplevel(self)
@@ -3228,7 +2417,7 @@ class App(ctk.CTk):
         parent_win.destroy()
         win = ctk.CTkToplevel(self)
         win.title("➕ Новая команда из обучения")
-        win.geometry("600x550")
+        win.geometry("600x760+20+10")
         win.transient(self)
         ctk.CTkLabel(win, text="➕ Создать команду",
                      font=("Arial", 16, "bold")).pack(pady=(20, 5))
@@ -3237,11 +2426,11 @@ class App(ctk.CTk):
         form = self._build_smart_command_form(
             win, default_phrase=phrase, default_action="program")
         btn_frame = ctk.CTkFrame(win, fg_color="transparent")
-        btn_frame.pack(pady=20)
+        self._pack_bottom_buttons(btn_frame, form["container"])
         def save():
             cmd = form["save_cmd"]()
-            if not cmd.get("name") or not cmd.get("triggers"):
-                self.log("⚠️ Заполни название и триггеры", "warning")
+            if not cmd.get("name") or not (cmd.get("triggers") or cmd.get("primary") or cmd.get("secondary")):
+                self.log("⚠️ Заполни название и слова триггера (первичные и/или вторичные)", "warning")
                 return
             self.cmd_mgr.add_command(cmd)
             self.learning_mgr.clear_phrase(phrase)
@@ -3264,17 +2453,17 @@ class App(ctk.CTk):
     def open_commands(self):
         win = ctk.CTkToplevel(self)
         win.title("➕ Новая команда")
-        win.geometry("600x550")
+        win.geometry("600x760+20+10")
         win.transient(self)
         ctk.CTkLabel(win, text="➕ Новая команда",
                      font=("Arial", 16, "bold")).pack(pady=(20, 10))
         form = self._build_smart_command_form(win, default_phrase="", default_action="text")
         btn_frame = ctk.CTkFrame(win, fg_color="transparent")
-        btn_frame.pack(pady=20)
+        self._pack_bottom_buttons(btn_frame, form["container"])
         def save_cmd():
             cmd = form["save_cmd"]()
-            if not cmd.get("name") or not cmd.get("triggers"):
-                self.log("⚠️ Заполни название и триггеры", "warning")
+            if not cmd.get("name") or not (cmd.get("triggers") or cmd.get("primary") or cmd.get("secondary")):
+                self.log("⚠️ Заполни название и слова триггера (первичные и/или вторичные)", "warning")
                 return
             self.cmd_mgr.add_command(cmd)
             self._refresh_cmd_list()
@@ -3339,6 +2528,30 @@ class App(ctk.CTk):
         ctk.CTkComboBox(theme_row, variable=theme_var,
                         values=list(theme_names.values()), width=160,
                         command=_on_theme_changed).pack(side="left", padx=5)
+        listening_var = ctk.BooleanVar(
+            value=bool(self.settings_manager.get("autostart_listening", True)))
+        ctk.CTkCheckBox(general_frame, text="Включать распознавание при запуске программы",
+                        variable=listening_var,
+                        command=lambda: self.settings_manager.set(
+                            "autostart_listening", listening_var.get())).pack(anchor="w", padx=15, pady=3)
+        barge_var = ctk.BooleanVar(
+            value=bool(self.settings_manager.get("barge_in_stop", True)))
+        ctk.CTkCheckBox(general_frame, text="Прерывать речь программы словом «стоп»",
+                        variable=barge_var,
+                        command=lambda: self.settings_manager.set(
+                            "barge_in_stop", barge_var.get())).pack(anchor="w", padx=15, pady=3)
+        beep_var = ctk.BooleanVar(
+            value=bool(self.settings_manager.get("listen_beep", True)))
+        ctk.CTkCheckBox(general_frame, text="Бип «слушаю» после речи программы",
+                        variable=beep_var,
+                        command=lambda: self.settings_manager.set(
+                            "listen_beep", beep_var.get())).pack(anchor="w", padx=15, pady=3)
+        confirm_var = ctk.BooleanVar(
+            value=bool(self.settings_manager.get("confirm_dangerous", True)))
+        ctk.CTkCheckBox(general_frame, text="Подтверждать опасные операции голосом (выключение, закрытие окон, запись файлов)",
+                        variable=confirm_var,
+                        command=lambda: self.settings_manager.set(
+                            "confirm_dangerous", confirm_var.get())).pack(anchor="w", padx=15, pady=3)
         autostart_var = ctk.BooleanVar(value=self.settings_manager.get("autostart", False))
         ctk.CTkCheckBox(general_frame, text="Запускать при входе в систему",
                         variable=autostart_var,
@@ -3833,19 +3046,27 @@ class App(ctk.CTk):
 
     def test_voice_biometric(self):
         if not self.voice_bio.is_enrolled():
-            self.settings_log_msg("❌ Голос не зарегистрирован.")
+            self.settings_log_msg("❌ Голос не зарегистрирован. Сначала запишите голос кнопкой «🎤 Зарегистрировать».")
             return
-        self.settings_log_msg("🎤 Тестирую голосовой отпечаток...")
+        self.settings_log_msg("🎤 Тестирую голосовой отпечаток... Говорите в микрофон (4 секунды)")
+        threading.Thread(target=self._test_voice_thread, daemon=True).start()
+
+    def _test_voice_thread(self):
         was_paused = False
         if self.engine and self.engine.is_alive():
             self.engine.pause()
             was_paused = True
         try:
+            self._play_listen_beep()
             recognized, score = self.voice_bio.verify(seconds=4)
             if recognized:
                 self.settings_log_msg(f"✅ Это ваш голос! Совпадение: {score:.3f}")
+            elif score == 0.0:
+                self.settings_log_msg("❌ Не удалось проверить: тишина или сбой микрофона (см. главный лог).")
             else:
-                self.settings_log_msg(f"❌ Голос не совпал: {score:.3f}")
+                self.settings_log_msg(f"❌ Голос не совпал: {score:.3f} (порог {self.voice_bio.threshold})")
+        except Exception as e:
+            self.settings_log_msg(f"❌ Ошибка теста голоса: {e}")
         finally:
             if was_paused:
                 self.engine.resume()
@@ -3863,7 +3084,9 @@ class App(ctk.CTk):
     def _test_challenge_thread(self):
         self.engine.pause()
         try:
-            ok, info = self.voice_bio.verify_with_challenge(self.engine.model, seconds=8)
+            ok, info = self.voice_bio.verify_with_challenge(
+                self.engine.model, seconds=8,
+                announce_callback=self.cmd_mgr._announce_challenge)
             if ok:
                 self.settings_log_msg(f"✅ Проверка пройдена! score={info['score']}")
             else:
@@ -4128,7 +3351,7 @@ class App(ctk.CTk):
             self.settings_log_msg(f"✅ Настройки плагина '{plugin.name}' сохранены")
             win.destroy()
         btn_frame = ctk.CTkFrame(win, fg_color="transparent")
-        btn_frame.pack(pady=20)
+        btn_frame.pack(side="bottom", pady=(10, 15))
         ctk.CTkButton(btn_frame, text="💾 Сохранить", command=save,
                       fg_color="#2CC985", width=150).pack(side="left", padx=5)
         ctk.CTkButton(btn_frame, text="❌ Отмена", command=win.destroy,

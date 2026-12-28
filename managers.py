@@ -8,6 +8,7 @@ import threading
 import subprocess
 import pickle
 import random
+import re
 import numpy as np
 import sounddevice as sd
 import customtkinter as ctk
@@ -16,10 +17,9 @@ import pygetwindow as gw
 from pathlib import Path
 
 # ============================================================
-# ПУТЬ К ДАННЫМ ПОЛЬЗОВАТЕЛЯ (запись)
+# ПУТЬ К ДАННЫМ ПОЛЬЗОВАТЕЛЯ (запись) — платформонезависимый, из app_paths
 # ============================================================
-_DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "VoiceControlHome"
-_DATA_DIR.mkdir(parents=True, exist_ok=True)
+from app_paths import DATA_DIR as _DATA_DIR
 
 
 def _data_path(filename: str) -> str:
@@ -807,10 +807,17 @@ class VoiceBiometricManager:
 
     def _record(self, seconds):
         frames = int(seconds * self.SAMPLE_RATE)
-        pcm = sd.rec(frames, samplerate=self.SAMPLE_RATE, channels=1, dtype='int16')
-        sd.wait()
-        pcm = pcm.flatten()
-        return pcm.tobytes(), pcm.astype(np.float32) / 32768.0
+        last_error = None
+        for _attempt in range(2):
+            try:
+                pcm = sd.rec(frames, samplerate=self.SAMPLE_RATE, channels=1, dtype='int16')
+                sd.wait()
+                pcm = pcm.flatten()
+                return pcm.tobytes(), pcm.astype(np.float32) / 32768.0
+            except Exception as e:
+                last_error = e
+                time.sleep(0.5)
+        raise last_error
 
     def enroll(self, num_samples=5, seconds=4):
         self.log(f"🎤 Начинаю регистрацию голоса ({num_samples} образцов по {seconds} сек)", "info")
@@ -878,17 +885,33 @@ class VoiceBiometricManager:
     def verify(self, seconds=4):
         if self.owner_embedding is None:
             return False, 0.0
-        _, audio = self._record(seconds)
+        try:
+            _, audio = self._record(seconds)
+        except Exception as e:
+            self.log(f"❌ Не удалось записать голос для проверки: {e}", "error")
+            return False, 0.0
+        if len(audio) == 0 or np.max(np.abs(audio)) < 0.01:
+            self.log("⚠️ Проверка голоса: тишина, микрофон молчит", "warning")
+            return False, 0.0
         score = self._cosine(self._embed(audio), self.owner_embedding)
         return score >= self.threshold, score
 
-    def verify_with_challenge(self, vosk_model, seconds=6):
+    def verify_with_challenge(self, vosk_model, seconds=6, announce_callback=None):
         if self.owner_embedding is None:
             return False, {"reason": "not_enrolled"}
         digits = [random.randint(0, 9) for _ in range(3)]
         phrase = " ".join(self.NUM_WORDS[d] for d in digits)
         self.log(f"🔐 Скажи: «{phrase}»", "warning")
-        pcm_bytes, audio = self._record(seconds)
+        if announce_callback is not None:
+            try:
+                announce_callback(phrase)
+            except Exception as e:
+                self.log(f"⚠️ Не удалось озвучить фразу challenge: {e}", "warning")
+        try:
+            pcm_bytes, audio = self._record(seconds)
+        except Exception as e:
+            return False, {"voice_ok": False, "score": 0.0, "phrase_ok": False,
+                            "expected": phrase, "heard": "", "error": str(e)}
         score = self._cosine(self._embed(audio), self.owner_embedding)
         voice_ok = score >= self.threshold
         from vosk import KaldiRecognizer
@@ -896,7 +919,14 @@ class VoiceBiometricManager:
         rec = KaldiRecognizer(vosk_model, self.SAMPLE_RATE)
         rec.AcceptWaveform(pcm_bytes)
         heard = _json.loads(rec.FinalResult()).get("text", "")
-        phrase_ok = heard.strip().lower() == phrase
+        # Нормализация: цифры -> слова, пунктуация убирается, фраза должна
+        # содержаться в услышанном как последовательность токенов
+        heard_norm = re.sub(r"\d", lambda m: " " + self.NUM_WORDS[int(m.group(0))] + " ", heard.lower())
+        heard_tokens = re.findall(r"[0-9a-zа-яё]+", heard_norm)
+        phrase_tokens = phrase.split()
+        phrase_ok = bool(phrase_tokens) and any(
+            heard_tokens[i:i + len(phrase_tokens)] == phrase_tokens
+            for i in range(len(heard_tokens) - len(phrase_tokens) + 1))
         return (voice_ok and phrase_ok), {
             "voice_ok": voice_ok, "score": round(score, 3),
             "phrase_ok": phrase_ok, "expected": phrase, "heard": heard

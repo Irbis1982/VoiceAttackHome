@@ -9,6 +9,9 @@ ml-dtypes==0.2.0
 opencv-python==4.10.0.84
 
 # Основные зависимости
+# PyTorch нужен Silero TTS (раньше стоял только руками в системном Python!).
+# CPU-сборка (не тянет CUDA): pip install torch==2.15.0 torchaudio==2.11.1 --index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0
 vosk==0.3.45
 customtkinter==5.2.2
 pyautogui==0.9.54

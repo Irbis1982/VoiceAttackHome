@@ -62,3 +62,5 @@ class MyPlugin(BasePlugin):
 | `media_control` | `media_play_pause`, `media_next`, `media_prev`, `media_stop`, `media_volume`, `media_youtube_search`, `media_browser_new_tab`, `media_browser_close_tab`, `media_browser_next_tab`, `media_browser_prev_tab`, `media_browser_reload` |
 | `app_catalog` | `apps_scan`, `apps_find`, `apps_launch`, `apps_list` (каталог: `%APPDATA%\VoiceControlHome\app_catalog.json`) |
 | `reminders` | `time_now`, `timer_set`, `timer_list`, `timer_cancel`, `reminder_add`, `reminder_list`, `reminder_done`, `reminder_delete`, `note_add`, `note_list`, `note_find`, `note_delete` (данные: `%APPDATA%\VoiceControlHome\reminders_data.json`) |
+| `window_manager` | `windows_list`, `windows_focus`, `windows_minimize`, `windows_close`, `windows_maximize`, `windows_move`, `windows_snap` |
+| `morning_brief` | `brief_now` (погода/курсы через встроенные инструменты, напоминания и заметки из плагина reminders) |

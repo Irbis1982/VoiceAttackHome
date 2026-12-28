@@ -9,8 +9,8 @@ print("=" * 50)
 print("Сборка VoiceControl Home через PyInstaller")
 print("=" * 50)
 
-# Чистим старые артефакты
-for d in ["build", "dist/VoiceControlHome", "VoiceControlHome.spec"]:
+# Чистим старые артефакты (spec НЕ трогаем: собираем по поддерживаемому VoiceControlHome.spec)
+for d in ["build", "dist/VoiceControlHome"]:
     if os.path.isdir(d):
         shutil.rmtree(d, ignore_errors=True)
     elif os.path.isfile(d):
@@ -20,46 +20,13 @@ for d in ["build", "dist/VoiceControlHome", "VoiceControlHome.spec"]:
             print(f"⚠️ Не удалось удалить {d} (занят процессом). Закрой программу и повтори.")
             sys.exit(1)
 
+# Сборка — только по поддерживаемому спеку (hiddenimports/collect-all живут там,
+# CLI-дубль с неполным списком плагинов и --exclude-module onnxruntime убран).
 cmd = [
     sys.executable, "-m", "PyInstaller",
     "--noconfirm",
     "--clean",
-    "--console",  # Консоль нужна для работы TTS (скрытим её программно)
-    "--name", "VoiceControlHome",
-    "--icon", "VCH.ico",
-    # Собираем ВСЁ из тяжёлых пакетов (DLL, модели, данные)
-    "--collect-all", "torch",
-    "--collect-all", "vosk",
-    "--collect-all", "customtkinter",
-    "--collect-all", "deepface",
-    "--collect-all", "tensorflow",
-    "--collect-all", "tf_keras",
-    "--collect-all", "cv2",
-    "--collect-all", "sounddevice",
-    "--collect-all", "pystray",
-    "--collect-all", "duckduckgo_search",
-    "--collect-all", "PIL",
-    # Динамические импорты, которые PyInstaller не видит сам
-    "--hidden-import", "plugins",
-    "--hidden-import", "plugins.file_manager",
-    "--hidden-import", "plugins.loader",
-    "--hidden-import", "plugins.base_plugin",
-    "--hidden-import", "vad",
-    "--hidden-import", "managers",
-    # Зависимости Silero TTS
-    "--hidden-import", "omegaconf",
-    "--hidden-import", "hydra",
-    "--hidden-import", "hydra.core",
-    "--hidden-import", "hydra.utils",
-    "--hidden-import", "torchaudio",
-    # Исключаем onnxruntime (он падает при анализе, а deepface без него работает через другие бэкенды)
-    "--exclude-module", "onnxruntime",
-    "--exclude-module", "onnxruntime.capi",
-    # Метаданные пакетов (нужны для importlib.metadata / pkg_resources)
-    "--copy-metadata", "gdown",
-    "--copy-metadata", "deepface",
-
-    "main.py",
+    "VoiceControlHome.spec",
 ]
 
 
